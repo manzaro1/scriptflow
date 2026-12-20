@@ -80,11 +80,9 @@ jobs:
 
       - name: Install frontend dependencies
         run: bun install
-        working-directory: /home/workspace/scriptflow
 
       - name: Build frontend
         run: bun run build
-        working-directory: /home/workspace/scriptflow
         env:
           VITE_API_URL: https://scriptflow-zaro.zocomputer.io
 
