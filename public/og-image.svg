@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" role="img" aria-labelledby="title desc">
+  <title id="title">ScriptFlow</title>
+  <desc id="desc">Screenwriting, storyboards, and AI writing tools</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#030712"/>
+      <stop offset="100%" stop-color="#1e1b4b"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#d946ef"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <circle cx="980" cy="120" r="220" fill="#7c3aed" opacity="0.18"/>
+  <circle cx="180" cy="520" r="260" fill="#d946ef" opacity="0.12"/>
+  <rect x="80" y="80" rx="28" width="84" height="84" fill="url(#accent)"/>
+  <path d="M108 132h28M108 146h28M150 110v44" stroke="#fff" stroke-width="8" stroke-linecap="round"/>
+  <text x="186" y="140" fill="#fff" font-family="Inter,Arial,sans-serif" font-size="48" font-weight="700">ScriptFlow</text>
+  <text x="80" y="280" fill="#fff" font-family="Inter,Arial,sans-serif" font-size="74" font-weight="800">Write the script.</text>
+  <text x="80" y="360" fill="url(#accent)" font-family="Inter,Arial,sans-serif" font-size="74" font-weight="800">Build the production.</text>
+  <text x="80" y="430" fill="#cbd5e1" font-family="Inter,Arial,sans-serif" font-size="34">Draft screenplays • Develop characters • AI feedback • Storyboards</text>
+  <rect x="80" y="490" rx="18" width="360" height="64" fill="#ffffff" fill-opacity="0.08" stroke="#ffffff" stroke-opacity="0.14"/>
+  <text x="112" y="532" fill="#e2e8f0" font-family="Inter,Arial,sans-serif" font-size="28">www.skriptflo.com</text>
+</svg>

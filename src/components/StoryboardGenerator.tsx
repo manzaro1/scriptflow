@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import { 
   Sparkles, 
   Loader2, 
@@ -72,12 +72,121 @@ const ASPECT_RATIOS = [
   { id: '16:9', name: '16:9 (HD / Digital)' },
 ];
 
+const API_BASE = import.meta.env.VITE_API_URL || 'https://www.skriptflo.com';
+
+const toAbsoluteUrl = (url: string) => (url?.startsWith('/') ? `${API_BASE}${url}` : url);
+
+// The API returns scenes -> shots; StoryboardView renders flat rows
+const flattenStoryboard = (scenes: any[]): StoryboardRow[] => {
+  const rows: StoryboardRow[] = [];
+  for (const scene of scenes || []) {
+    for (const shot of scene.shots || []) {
+      rows.push({
+        id: shot.id,
+        sceneTitle: scene.slugline || scene.location || 'SCENE',
+        shotNumber: shot.shotNumber || '',
+        shotType: shot.shotType || '',
+        shotCategory: shot.shotCategory,
+        cameraAngle: shot.cameraAngle || shot.cameraMovement || '',
+        movement: shot.movement || shot.cameraMovement || '',
+        lens: shot.lens || '35mm',
+        visualPrompt: shot.imagePrompt || shot.description || shot.detailedAction || '',
+        blockingNotes: shot.detailedAction || shot.description || '',
+        audioTag: shot.dialogue || scene.mood || '',
+        sfx: Array.isArray(shot.soundEffects) ? shot.soundEffects.join(', ') : shot.sfx || '',
+        transition: shot.transition || 'cut',
+        emotion: shot.emotion || shot.mood || '',
+        colorGrade: shot.colorGrade || '',
+        lighting: shot.lighting || '',
+        imageUrl: shot.imageUrl,
+      });
+    }
+  }
+  return rows;
+};
+
 const StoryboardGenerator = ({ isOpen, onOpenChange, scriptBlocks, scriptTitle, scriptId }: StoryboardGeneratorProps) => {
   const [isGenerating, setIsGenerating] = useState(false);
   const [showResult, setShowResult] = useState(false);
   const [selectedModel, setSelectedModel] = useState('gemini-pro-vision');
   const [aspectRatio, setAspectRatio] = useState<'2.39:1' | '1.85:1' | '16:9'>('2.39:1');
   const [storyboardData, setStoryboardData] = useState<StoryboardRow[]>([]);
+  const [storyboardId, setStoryboardId] = useState<string | null>(null);
+  const [generatingShots, setGeneratingShots] = useState<Set<string>>(new Set());
+  const [imageProgress, setImageProgress] = useState<{ done: number; total: number } | null>(null);
+  const [generatingVideo, setGeneratingVideo] = useState(false);
+
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const FRAME_GAP_MS = 52000;
+  const lastImageStartRef = useRef(0);
+
+  const requestShotImage = async (
+    row: StoryboardRow,
+    prompt: string,
+    sbId: string | null,
+  ): Promise<string> => {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const res = await fetch(`${API_BASE}/api/storyboard/regenerate-image`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${api.getToken()}`,
+        },
+        body: JSON.stringify({
+          shotId: row.id,
+          prompt,
+          storyboardId: sbId ?? undefined,
+          aspectRatio,
+          seed: Math.floor(Math.random() * 1_000_000),
+        }),
+      });
+      if (res.status === 429) {
+        const body = await res.json().catch(() => ({}));
+        await sleep(Math.max((body.retryAfterSeconds || 50) * 1000 + 4000, 8000));
+        continue;
+      }
+      if (!res.ok) throw new Error('Failed to generate image');
+      const { imageUrl, note } = await res.json();
+      if (!imageUrl) throw new Error(note || 'Failed to generate image');
+      // note is set when falling back to a placeholder (no image model available);
+      // accept the placeholder image so the storyboard still renders.
+      return toAbsoluteUrl(imageUrl);
+    }
+    throw new Error('Image provider rate limited');
+  };
+
+  const generateImagesForRows = async (rows: StoryboardRow[], sbId: string | null) => {
+    const pending = rows.filter((r) => !r.imageUrl);
+    if (pending.length === 0) return;
+
+    setImageProgress({ done: 0, total: pending.length });
+    let done = 0;
+
+    for (const row of pending) {
+      const wait = lastImageStartRef.current + FRAME_GAP_MS - Date.now();
+      if (wait > 0) {
+        setImageProgress({ done, total: pending.length });
+        await sleep(wait);
+      }
+      lastImageStartRef.current = Date.now();
+      setGeneratingShots((prev) => new Set(prev).add(row.id));
+      try {
+        const url = await requestShotImage(row, row.visualPrompt, sbId);
+        setStoryboardData((prev) => prev.map((r) => (r.id === row.id ? { ...r, imageUrl: url } : r)));
+      } catch {
+        setStoryboardData((prev) => prev.map((r) => (r.id === row.id ? { ...r, imageUrl: undefined } : r)));
+      } finally {
+        setGeneratingShots((prev) => {
+          const n = new Set(prev);
+          n.delete(row.id);
+          return n;
+        });
+        done += 1;
+        setImageProgress({ done, total: pending.length });
+      }
+    }
+    setImageProgress(null);
+  };
 
   const handleGenerate = async () => {
     if (!scriptId) {
@@ -90,7 +199,7 @@ const StoryboardGenerator = ({ isOpen, onOpenChange, scriptBlocks, scriptTitle, 
 
     try {
       // Call local API instead of Supabase
-      const response = await fetch(`${import.meta.env.VITE_API_URL || 'https://scriptflow-zaro.zocomputer.io'}/api/storyboard/generate`, {
+      const response = await fetch(`${API_BASE}/api/storyboard/generate`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -116,11 +225,16 @@ const StoryboardGenerator = ({ isOpen, onOpenChange, scriptBlocks, scriptTitle, 
       }
 
       const generatedData = await response.json();
-      
+      const rows = flattenStoryboard(generatedData.storyboard);
+      const sbId = generatedData.storyboardId || null;
+
       // The API already saves to the database, just use the returned data
-      setStoryboardData(generatedData.storyboard || []);
+      setStoryboardId(sbId);
+      setStoryboardData(rows);
       setShowResult(true);
-      showSuccess(`Production Blueprint forged and saved.`);
+      showSuccess(`Storyboard structure ready (${rows.length} shots).`);
+      showSuccess('Generating images in background...');
+      void generateImagesForRows(rows, sbId);
     } catch (error: any) {
       console.error("[Generator] Error:", error);
       showError(error.message || "Failed to forge storyboard blueprint.");
@@ -171,21 +285,64 @@ const StoryboardGenerator = ({ isOpen, onOpenChange, scriptBlocks, scriptTitle, 
     }
   };
 
-  const handleRegenerateShot = (id: string, newPrompt?: string) => {
-    setStoryboardData(prev => prev.map(row => row.id === id ? { ...row, imageUrl: undefined } : row));
+  const handleRegenerateShot = async (id: string, newPrompt?: string) => {
+    const row = storyboardData.find((r) => r.id === id);
+    if (!row) return;
+    const prompt = newPrompt || row.visualPrompt;
 
-    setTimeout(() => {
-      setStoryboardData(prev => prev.map(row => {
-        if (row.id === id) {
-          return { 
-            ...row, 
-            visualPrompt: newPrompt || row.visualPrompt,
-            imageUrl: `https://images.unsplash.com/photo-${Math.floor(Math.random() * 10000000)}?auto=format&fit=crop&q=80&w=1200`
-          };
-        }
-        return row;
-      }));
-    }, 1500);
+    setStoryboardData((prev) =>
+      prev.map((r) => (r.id === id ? { ...r, visualPrompt: prompt, imageUrl: undefined } : r)),
+    );
+    setGeneratingShots((prev) => new Set(prev).add(id));
+    try {
+      const wait = lastImageStartRef.current + FRAME_GAP_MS - Date.now();
+      if (wait > 0) await sleep(wait);
+      lastImageStartRef.current = Date.now();
+      const url = await requestShotImage(row, prompt, storyboardId);
+      setStoryboardData((prev) => prev.map((r) => (r.id === id ? { ...r, imageUrl: url } : r)));
+    } catch {
+      showError('Image generation failed for this shot. Try again.');
+    } finally {
+      setGeneratingShots((prev) => {
+        const n = new Set(prev);
+        n.delete(id);
+        return n;
+      });
+    }
+  };
+
+  const handleGenerateVideo = async (id: string) => {
+    const row = storyboardData.find((r) => r.id === id);
+    if (!row) return;
+    setGeneratingVideo(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/storyboard/regenerate-video`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${api.getToken()}`
+        },
+        body: JSON.stringify({
+          shotId: row.id,
+          prompt: row.visualPrompt,
+          storyboardId: storyboardId,
+          aspectRatio,
+          imageUrl: row.imageUrl,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || err.note || 'Failed to generate video');
+      }
+      const data = await res.json();
+      const videoUrl = data.videoUrl;
+      if (!videoUrl) throw new Error(data.note || 'No video returned');
+      setStoryboardData((prev) => prev.map((r) => (r.id === id ? { ...r, videoUrl: toAbsoluteUrl(videoUrl) } : r)));
+    } catch (e: any) {
+      showError(e.message || 'Video generation failed for this shot.');
+    } finally {
+      setGeneratingVideo(false);
+    }
   };
 
   return (
@@ -315,7 +472,25 @@ const StoryboardGenerator = ({ isOpen, onOpenChange, scriptBlocks, scriptTitle, 
                 data={storyboardData} 
                 aspectRatio={aspectRatio}
                 onRegenerateShot={handleRegenerateShot} 
+                onGenerateVideo={handleGenerateVideo}
               />
+              {imageProgress && (
+                <div className="mt-4 flex items-center gap-3 text-xs text-orange-400">
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  <span className="shrink-0">
+                    Rendering shot images {imageProgress.done}/{imageProgress.total}
+                    {generatingShots.size > 0 ? ` (${generatingShots.size} in progress)` : ''}
+                  </span>
+                  <div className="flex-1 h-1.5 bg-white/10 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-orange-500 to-amber-500 transition-all"
+                      style={{
+                        width: `${(imageProgress.done / Math.max(imageProgress.total, 1)) * 100}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>

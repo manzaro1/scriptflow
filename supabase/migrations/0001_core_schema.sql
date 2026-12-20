@@ -1,5 +1,5 @@
 -- Migration 0001: Core Schema
--- Profiles, Scripts, Storyboards, Collaborators + base RLS + auto-seed on signup
+-- Profiles, Scripts, Storyboards, Collaborators + base RLS
 
 -- 1. Profiles
 CREATE TABLE IF NOT EXISTS public.profiles (
@@ -62,35 +62,15 @@ CREATE POLICY "collaborators_insert" ON public.script_collaborators FOR INSERT T
 CREATE POLICY "collaborators_update" ON public.script_collaborators FOR UPDATE TO authenticated USING (EXISTS (SELECT 1 FROM public.scripts WHERE id = script_id AND user_id = auth.uid()));
 CREATE POLICY "collaborators_delete" ON public.script_collaborators FOR DELETE TO authenticated USING (EXISTS (SELECT 1 FROM public.scripts WHERE id = script_id AND user_id = auth.uid()));
 
--- 5. Auto-seed on signup
+-- 5. Auto-create profile on signup
 CREATE OR REPLACE FUNCTION public.handle_new_user()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 SECURITY DEFINER SET search_path = ''
 AS $$
-DECLARE
-  new_script_id UUID;
 BEGIN
   INSERT INTO public.profiles (id, first_name)
   VALUES (new.id, new.raw_user_meta_data ->> 'first_name');
-
-  INSERT INTO public.scripts (user_id, title, author, genre, content)
-  VALUES (
-    new.id,
-    'The Neon Horizon',
-    COALESCE(new.raw_user_meta_data ->> 'first_name', 'Anonymous'),
-    'Sci-Fi',
-    '[{"id":"1","type":"slugline","content":"EXT. CITY SKYLINE - NIGHT"},{"id":"2","type":"action","content":"Rain hammers the neon-lit streets. A lone figure stands at the edge of the rooftop."},{"id":"3","type":"character","content":"KAI"},{"id":"4","type":"parenthetical","content":"breathing heavily"},{"id":"5","type":"dialogue","content":"This wasn\'t the plan."}]'::jsonb
-  ) RETURNING id INTO new_script_id;
-
-  INSERT INTO public.storyboards (script_id, user_id, data, aspect_ratio)
-  VALUES (
-    new_script_id,
-    new.id,
-    '[{"id":"1","sceneTitle":"EXT. CITY SKYLINE - NIGHT","shotNumber":"01","shotType":"WIDE SHOT","cameraAngle":"High Angle","movement":"Static","lens":"24mm","emotion":"Tense","lighting":"Neon","colorGrade":"Teal Orange","visualPrompt":"Cinematic rain, neon city, lone figure.","audioTag":"[Ambient]","sfx":"Rain","transition":"FADE IN"}]'::jsonb,
-    '2.39:1'
-  );
-
   RETURN new;
 END;
 $$;

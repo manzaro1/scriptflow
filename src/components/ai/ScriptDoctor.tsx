@@ -90,8 +90,16 @@ CRITICAL: Return ONLY valid JSON array. No markdown fences, no explanation.`,
     }
 
     const parsed = extractJSONFromResponse(text);
+    let items: any[] | null = null;
     if (Array.isArray(parsed)) {
-      setDiagnostics(parsed);
+      items = parsed;
+    } else if (parsed && typeof parsed === 'object') {
+      const wrapped = parsed.diagnostics || parsed.issues || parsed.results || parsed.data || parsed.items;
+      if (Array.isArray(wrapped)) items = wrapped;
+    }
+
+    if (items) {
+      setDiagnostics(items.filter(Boolean));
     } else {
       console.error('[ScriptDoctor] Failed to parse:', text?.substring(0, 200));
       showError("Failed to parse analysis results. Please try again.");

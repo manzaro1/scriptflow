@@ -91,8 +91,16 @@ CRITICAL: Return ONLY valid JSON array. No markdown fences.`,
     }
 
     const parsed = extractJSONFromResponse(text);
+    let items: any[] | null = null;
     if (Array.isArray(parsed)) {
-      setHoles(parsed);
+      items = parsed;
+    } else if (parsed && typeof parsed === 'object') {
+      const wrapped = parsed.holes || parsed.plotHoles || parsed.issues || parsed.results || parsed.data || parsed.items;
+      if (Array.isArray(wrapped)) items = wrapped;
+    }
+
+    if (items) {
+      setHoles(items.filter(Boolean));
     } else {
       console.error('[PlotHoleDetector] Failed to parse:', text?.substring(0, 200));
       showError("Failed to parse analysis results. Please try again.");

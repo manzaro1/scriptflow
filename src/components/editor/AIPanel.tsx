@@ -3,7 +3,7 @@
 import React from 'react';
 import { BrainCircuit, MessageSquare, Stethoscope, Activity, Palette, X, AlignLeft, Search, Users, FileText } from 'lucide-react';
 import { Button } from "@/components/ui/button";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { motion } from "framer-motion";
 import ProductionOverseer from "@/components/ProductionOverseer";
 import CharacterChat from "@/components/CharacterChat";
@@ -48,6 +48,7 @@ interface AIPanelProps {
   scriptTitle?: string;
   onFixBlock?: (blockIndex: number, newType: string, newContent: string) => void;
   onFixAll?: (fixes: { blockIndex: number; newType: string; newContent: string }[]) => void;
+  asSheet?: boolean;
 }
 
 const AIPanel = ({
@@ -62,17 +63,12 @@ const AIPanel = ({
   scriptTitle,
   onFixBlock,
   onFixAll,
+  asSheet,
 }: AIPanelProps) => {
   if (!isOpen) return null;
 
-  return (
-    <motion.aside
-      initial={{ width: 0, opacity: 0 }}
-      animate={{ width: 380, opacity: 1 }}
-      exit={{ width: 0, opacity: 0 }}
-      transition={{ duration: 0.25, ease: "easeInOut" }}
-      className="border-l bg-background flex flex-col shrink-0 overflow-hidden"
-    >
+  const content = (
+    <div className={asSheet ? "h-full flex flex-col bg-background" : "h-full flex flex-col"}>
       <div className="p-3 border-b">
         <div className="flex items-center justify-between mb-2">
           <span className="text-[10px] font-black uppercase tracking-widest text-muted-foreground">AI Studio</span>
@@ -86,7 +82,7 @@ const AIPanel = ({
               {AI_TABS_ROW1.map(tab => (
                 <TabsTrigger key={tab.id} value={tab.id} className="text-[9px] uppercase font-bold px-1.5 h-7 gap-1">
                   {tab.icon}
-                  <span className="hidden lg:inline">{tab.label}</span>
+                  <span className="hidden sm:inline">{tab.label}</span>
                 </TabsTrigger>
               ))}
             </TabsList>
@@ -94,27 +90,23 @@ const AIPanel = ({
               {AI_TABS_ROW2.map(tab => (
                 <TabsTrigger key={tab.id} value={tab.id} className="text-[9px] uppercase font-bold px-1.5 h-7 gap-1">
                   {tab.icon}
-                  <span className="hidden lg:inline">{tab.label}</span>
+                  <span className="hidden sm:inline">{tab.label}</span>
                 </TabsTrigger>
               ))}
             </TabsList>
           </div>
         </Tabs>
       </div>
-      <div className="flex-1 overflow-y-auto">
-        {aiTab === 'overseer' && (
-          <div className="p-4">
-            <ProductionOverseer blocks={blocks} />
-          </div>
-        )}
+      <div className="flex-1 min-h-0 overflow-hidden">
+        {aiTab === 'overseer' && <div className="h-full overflow-y-auto p-4"><ProductionOverseer blocks={blocks} /></div>}
         {aiTab === 'chat' && (
-          <div className="h-full">
+          <div className="h-full min-h-0">
             {uniqueCharacters.length === 0 ? (
               <div className="flex flex-col items-center justify-center h-full p-6 text-center">
                 <p className="text-sm text-muted-foreground">No characters in script yet.</p>
               </div>
             ) : !activeCharChat ? (
-              <div className="p-4 space-y-2">
+              <div className="p-4 space-y-2 overflow-y-auto h-full">
                 <p className="text-xs font-bold uppercase text-muted-foreground mb-3">Select character:</p>
                 {uniqueCharacters.map(name => (
                   <button
@@ -130,50 +122,32 @@ const AIPanel = ({
                 ))}
               </div>
             ) : (
-              <CharacterChat
-                characterName={activeCharChat}
-                scriptBlocks={blocks}
-                onBack={() => setActiveCharChat(null)}
-              />
+              <CharacterChat characterName={activeCharChat} scriptBlocks={blocks} onBack={() => setActiveCharChat(null)} />
             )}
           </div>
         )}
-        {aiTab === 'doctor' && (
-          <div className="p-4">
-            <ScriptDoctor blocks={blocks} />
-          </div>
-        )}
-        {aiTab === 'arcs' && (
-          <div className="p-4">
-            <CharacterArcTracker blocks={blocks} characters={uniqueCharacters} />
-          </div>
-        )}
-        {aiTab === 'tone' && (
-          <div className="p-4">
-            <ToneMoodAnalyzer blocks={blocks} />
-          </div>
-        )}
-        {aiTab === 'formatter' && (
-          <div className="p-4">
-            <ScriptFormatter blocks={blocks} onFixBlock={onFixBlock} onFixAll={onFixAll} />
-          </div>
-        )}
-        {aiTab === 'plotholes' && (
-          <div className="p-4">
-            <PlotHoleDetector blocks={blocks} />
-          </div>
-        )}
-        {aiTab === 'casting' && (
-          <div className="p-4">
-            <CastingSuggestions blocks={blocks} characters={uniqueCharacters} />
-          </div>
-        )}
-        {aiTab === 'coverage' && (
-          <div className="p-4">
-            <CoverageReport blocks={blocks} scriptTitle={scriptTitle} />
-          </div>
-        )}
+        {aiTab === 'doctor' && <div className="h-full overflow-y-auto p-4"><ScriptDoctor blocks={blocks} /></div>}
+        {aiTab === 'arcs' && <div className="h-full overflow-y-auto p-4"><CharacterArcTracker blocks={blocks} characters={uniqueCharacters} /></div>}
+        {aiTab === 'tone' && <div className="h-full overflow-y-auto p-4"><ToneMoodAnalyzer blocks={blocks} /></div>}
+        {aiTab === 'formatter' && <div className="h-full overflow-y-auto p-4"><ScriptFormatter blocks={blocks} onFixBlock={onFixBlock} onFixAll={onFixAll} /></div>}
+        {aiTab === 'plotholes' && <div className="h-full overflow-y-auto p-4"><PlotHoleDetector blocks={blocks} /></div>}
+        {aiTab === 'casting' && <div className="h-full overflow-y-auto p-4"><CastingSuggestions blocks={blocks} characters={uniqueCharacters} /></div>}
+        {aiTab === 'coverage' && <div className="h-full overflow-y-auto p-4"><CoverageReport blocks={blocks} scriptTitle={scriptTitle} /></div>}
       </div>
+    </div>
+  );
+
+  if (asSheet) return content;
+
+  return (
+    <motion.aside
+      initial={{ width: 0, opacity: 0 }}
+      animate={{ width: 380, opacity: 1 }}
+      exit={{ width: 0, opacity: 0 }}
+      transition={{ duration: 0.25, ease: "easeInOut" }}
+      className="border-l bg-background flex flex-col shrink-0 overflow-hidden"
+    >
+      {content}
     </motion.aside>
   );
 };

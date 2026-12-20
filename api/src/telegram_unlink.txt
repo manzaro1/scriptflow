@@ -1,0 +1,16 @@
+
+    // Unlink Telegram account
+    if (text.startsWith('/unlink')) {
+      const link = db.query('SELECT * FROM telegram_links WHERE telegram_id = ?').get(telegramId) as any;
+      
+      if (link) {
+        db.query('DELETE FROM telegram_links WHERE telegram_id = ?').run(telegramId);
+        db.query('DELETE FROM telegram_sessions WHERE telegram_id = ?').run(telegramId);
+        db.query('DELETE FROM telegram_conversations WHERE telegram_id = ?').run(telegramId);
+        await sendTelegramMessage(chatId, '🔗 Your Telegram account has been unlinked from ScriptFlow.\n\nUse /link to connect again.');
+      } else {
+        await sendTelegramMessage(chatId, '❌ No account is currently linked.');
+      }
+      return { ok: true };
+    }
+

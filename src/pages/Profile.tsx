@@ -28,6 +28,7 @@ import {
   XCircle,
   Eye,
   EyeOff,
+  Download,
   MessageCircle,
   Link2
 } from 'lucide-react';
@@ -49,16 +50,48 @@ import { useAuth } from "@/hooks/use-auth";
 import { sanitizeInput } from "@/utils/security";
 import { AI_PROVIDERS, AIProvider, loadAIConfig, saveAIConfig } from "@/utils/ai-providers";
 import { testAPIKey } from "@/utils/ai-providers";
-import { useSearchParams } from "react-router-dom";
+import { useSearchParams, useNavigate } from "react-router-dom";
 import { api } from "@/lib/api";
+import { COUNTRIES, PROFESSIONS } from "./ProfileSetup";
 
 const Profile = () => {
-  const [globalModel, setGlobalModel] = useState("k2think");
+  const [globalModel, setGlobalModel] = useState("k2-horizon");
   const [isAdminUser, setIsAdminUser] = useState(false);
 
   const [searchParams] = useSearchParams();
   const defaultTab = searchParams.get('tab') || 'account';
-  const { user: currentUser } = useAuth();
+  const { user: currentUser, updateUser } = useAuth();
+
+  // Editable profile fields (Profile Setup can be finished/skipped here later)
+  const [fullName, setFullName] = useState(currentUser?.full_name || '');
+  const [country, setCountry] = useState(currentUser?.country || '');
+  const [profession, setProfession] = useState(currentUser?.profession || '');
+  const [savingProfile, setSavingProfile] = useState(false);
+
+  useEffect(() => {
+    if (currentUser) {
+      setFullName(currentUser.full_name || '');
+      setCountry(currentUser.country || '');
+      setProfession(currentUser.profession || '');
+    }
+  }, [currentUser?.id, currentUser?.profile_complete]);
+
+  const handleSaveProfile = async () => {
+    if (!fullName.trim()) {
+      showError('Please enter your full name');
+      return;
+    }
+    setSavingProfile(true);
+    try {
+      const updated = await api.updateProfile({ full_name: fullName.trim(), country, profession });
+      updateUser(updated);
+      showSuccess('Profile updated successfully');
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'Failed to update profile');
+    } finally {
+      setSavingProfile(false);
+    }
+  };
 
   // Check if user is admin
   useEffect(() => {
@@ -107,12 +140,41 @@ const Profile = () => {
   const [teamMembers, setTeamMembers] = useState<any[]>([]);
   const [loadingTeam, setLoadingTeam] = useState(false);
   const [inviteLoading, setInviteLoading] = useState(false);
+
+  const loadBilling = useCallback(async () => {
+    if (!currentUser) return;
+    setBillingLoading(true);
+    try {
+      const [sub, usg] = await Promise.all([
+        api.getSubscription().catch(() => null),
+        api.getUsage().catch(() => null),
+      ]);
+      setSubscription(sub);
+      setUsage(usg);
+    } finally {
+      setBillingLoading(false);
+    }
+  }, [currentUser]);
+
+  useEffect(() => { loadBilling(); }, [loadBilling]);
   // Telegram linking state
   const [telegramLinked, setTelegramLinked] = useState(false);
   const [telegramUsername, setTelegramUsername] = useState('');
   const [telegramLinkCode, setTelegramLinkCode] = useState('');
   const [telegramError, setTelegramError] = useState<string | null>(null);
+  const [exportLoading, setExportLoading] = useState(false);
+  const [backupEmailLoading, setBackupEmailLoading] = useState(false);
+  const [deleteConfirm, setDeleteConfirm] = useState('');
+  const [deleting, setDeleting] = useState(false);
+  const [deletionSuccess, setDeletionSuccess] = useState(false);
   const [loadingTelegram, setLoadingTelegram] = useState(false);
+
+  // Billing
+  const [subscription, setSubscription] = useState<any>(null);
+  const [usage, setUsage] = useState<any>(null);
+  const [billingLoading, setBillingLoading] = useState(false);
+  const [portalLoading, setPortalLoading] = useState(false);
+  const navigate = useNavigate();
 
 
   useEffect(() => {
@@ -325,6 +387,10 @@ const Profile = () => {
                   <Shield size={16} />
                   Security
                 </TabsTrigger>
+                <TabsTrigger value="privacy" className="gap-2">
+                  <Mail size={16} />
+                  Privacy
+                </TabsTrigger>
                 <TabsTrigger value="ai" className="gap-2">
                   <BrainCircuit size={16} />
                   AI
@@ -353,6 +419,54 @@ const Profile = () => {
                         <Label htmlFor="email">Email Address</Label>
                         <Input id="email" defaultValue={currentUser?.email || ""} readOnly className="bg-muted" />
                       </div>
+                      <div className="space-y-2">
+                        <Label htmlFor="fullName">Full Name</Label>
+                        <Input
+                          id="fullName"
+                          value={fullName}
+                          onChange={(e) => setFullName(e.target.value)}
+                          placeholder="Your full name"
+                        />
+                      </div>
+                      <div className="space-y-2">
+                        <Label htmlFor="country">Country</Label>
+                        <select
+                          id="country"
+                          value={country}
+                          onChange={(e) => setCountry(e.target.value)}
+                          className="w-full h-10 px-3 rounded-md border border-input bg-background text-sm"
+                        >
+                          <option value="">Select your country</option>
+                          {COUNTRIES.map(c => (
+                            <option key={c} value={c}>{c}</option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="space-y-2">
+                        <Label htmlFor="profession">Profession</Label>
+                        <select
+                          id="profession"
+                          value={profession}
+                          onChange={(e) => setProfession(e.target.value)}
+                          className="w-full h-10 px-3 rounded-md border border-input bg-background text-sm"
+                        >
+                          <option value="">Select your profession</option>
+                          {PROFESSIONS.map(p => (
+                            <option key={p} value={p}>{p}</option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <Button onClick={handleSaveProfile} disabled={savingProfile}>
+                        {savingProfile ? <Loader2 className="animate-spin mr-2" size={16} /> : null}
+                        Save Profile
+                      </Button>
+                      {!currentUser?.profile_complete && (
+                        <span className="text-xs text-muted-foreground">
+                          Your profile is incomplete — finishing this removes the setup reminder.
+                        </span>
+                      )}
                     </div>
                   </CardContent>
                 </Card>
@@ -650,28 +764,76 @@ const Profile = () => {
                 <Card>
                   <CardHeader>
                     <CardTitle>Current Plan</CardTitle>
-                    <CardDescription>You are currently on the Pro Annual plan.</CardDescription>
+                    <CardDescription>
+                      {billingLoading ? 'Loading your subscription...' : subscription
+                        ? `You are on the ${subscription.name || subscription.plan_id || 'Free'} plan.`
+                        : 'Manage your subscription and usage.'}
+                    </CardDescription>
                   </CardHeader>
                   <CardContent className="space-y-6">
-                    <div className="flex items-center justify-between p-4 bg-primary/5 rounded-lg border border-primary/20">
-                      <div className="flex items-center gap-3">
-                        <div className="p-2 bg-primary text-primary-foreground rounded-full">
-                          <Zap size={20} />
-                        </div>
-                        <div>
-                          <p className="font-bold text-lg">Pro Plan</p>
-                          <p className="text-sm text-muted-foreground">Next billing date: Oct 12, 2024</p>
-                        </div>
+                    {billingLoading ? (
+                      <div className="flex items-center justify-center py-8 text-muted-foreground gap-2">
+                        <Loader2 className="h-5 w-5 animate-spin" /> Loading billing details...
                       </div>
-                      <div className="text-right">
-                        <p className="text-2xl font-bold">$120</p>
-                        <p className="text-xs text-muted-foreground">per year</p>
-                      </div>
-                    </div>
+                    ) : (
+                      <>
+                        <div className="flex items-center justify-between p-4 bg-primary/5 rounded-lg border border-primary/20">
+                          <div className="flex items-center gap-3">
+                            <div className="p-2 bg-primary text-primary-foreground rounded-full">
+                              <Zap size={20} />
+                            </div>
+                            <div>
+                              <p className="font-bold text-lg">{subscription?.name || 'Free'} Plan</p>
+                              <p className="text-sm text-muted-foreground">
+                                {subscription?.status === 'active' && subscription?.plan_id && subscription.plan_id !== 'free'
+                                  ? `Status: Active${subscription.current_period_end ? ` · Renews ${new Date(subscription.current_period_end).toLocaleDateString()}` : ''}`
+                                  : subscription?.plan_id === 'free' || !subscription?.plan_id
+                                  ? 'Free tier — upgrade for more scripts, AI, and exports.'
+                                  : `Status: ${subscription?.status || 'active'}`}
+                              </p>
+                              {subscription?.billing_cycle && subscription?.plan_id !== 'free' && (
+                                <p className="text-xs text-muted-foreground capitalize">{subscription.billing_cycle} billing</p>
+                              )}
+                            </div>
+                          </div>
+                          <div className="text-right">
+                            <p className="text-2xl font-bold capitalize">{subscription?.plan_id || 'free'}</p>
+                            <p className="text-xs text-muted-foreground">{subscription?.plan_id === 'free' || !subscription?.plan_id ? 'no charge' : subscription?.billing_cycle || 'monthly'}</p>
+                          </div>
+                        </div>
+
+                        {usage && (
+                          <div className="grid gap-3 sm:grid-cols-2">
+                            <div className="rounded-lg border p-3">
+                              <p className="text-xs text-muted-foreground">Scripts</p>
+                              <p className="text-lg font-semibold">{usage.scriptsUsed ?? 0}{usage.maxScripts > 0 ? ` / ${usage.maxScripts}` : ' / Unlimited'}</p>
+                            </div>
+                            <div className="rounded-lg border p-3">
+                              <p className="text-xs text-muted-foreground">AI scene generations (this month)</p>
+                              <p className="text-lg font-semibold">{usage.sceneGenerationsUsed ?? 0}{usage.maxSceneGenerations > 0 ? ` / ${usage.maxSceneGenerations}` : ' / Unlimited'}</p>
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    )}
                   </CardContent>
-                  <CardFooter className="border-t px-6 py-4 flex justify-between">
-                    <Button variant="outline" size="sm">Cancel Subscription</Button>
-                    <Button size="sm">Upgrade Plan</Button>
+                  <CardFooter className="border-t px-6 py-4 flex justify-between gap-2 flex-wrap">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={async () => {
+                        if (!subscription || subscription.plan_id === 'free') return;
+                        if (!confirm('Cancel your subscription at period end?')) return;
+                        try { await api.cancelSubscription(); showSuccess('Subscription will cancel at period end.'); loadBilling(); }
+                        catch (e: any) { showError(e.message || 'Failed to cancel subscription'); }
+                      }}
+                      disabled={billingLoading || !subscription || subscription.plan_id === 'free'}
+                    >
+                      Cancel Subscription
+                    </Button>
+                    <Button size="sm" onClick={() => navigate('/pricing')}>
+                      {subscription?.plan_id && subscription.plan_id !== 'free' ? 'Change Plan' : 'Upgrade Plan'}
+                    </Button>
                   </CardFooter>
                 </Card>
               </TabsContent>
@@ -699,6 +861,105 @@ const Profile = () => {
                 </Card>
               </TabsContent>
 
+              {/* ==================== PRIVACY & DATA ==================== */}
+              <TabsContent value="privacy">
+                <Card>
+                  <CardHeader>
+                    <CardTitle>Privacy & Data Rights</CardTitle>
+                    <CardDescription>Manage your data under GDPR — access, export, or delete.</CardDescription>
+                  </CardHeader>
+                  <CardContent className="space-y-6">
+                    <div className="p-4 bg-muted/50 rounded-lg space-y-2 text-sm text-muted-foreground">
+                      <p><strong>What we store:</strong> Your email, display name, scripts, characters, storyboards, and session history.</p>
+                      <p><strong>Marketing emails:</strong> You receive our weekly writing digest only if you opted in during signup. Unsubscribe anytime via the link in any email or by toggling below.</p>
+                      <p><strong>Your rights:</strong> You can request a full copy of your data (Article 20), or erase everything permanently (Article 17).</p>
+                    </div>
+
+                    <div className="flex items-center gap-3">
+                      <input type="checkbox" id="marketing-opt-in" checked={currentUser?.marketing_consent === 1 || currentUser?.marketing_consent === true}
+                        onChange={async (e) => {
+                          try {
+                            const marketing_consent = e.target.checked ? 1 : 0;
+                            const updated = await api.updateProfile({ marketing_consent });
+                            updateUser({ ...currentUser, ...updated, marketing_consent });
+                            showSuccess('Preference updated');
+                          } catch { showError('Failed to update preference'); }
+                        }}
+                        className="rounded border-border" />
+                      <Label htmlFor="marketing-opt-in" className="text-sm cursor-pointer select-none">Send me product updates and weekly writing emails</Label>
+                    </div>
+
+                    <div className="border-t pt-6 space-y-4">
+                      <h3 className="font-semibold">Script Backup by Email</h3>
+                      <p className="text-sm text-muted-foreground">Email copies of all your scripts to your account email so you can keep and re-upload them later if needed.</p>
+                      <Button onClick={async () => {
+                        setBackupEmailLoading(true);
+                        try {
+                          const res = await api.emailAllScriptsBackup();
+                          if (res.sent === 0) showSuccess('No scripts to back up.');
+                          else showSuccess(`Backup emailed: ${res.sent}/${res.total ?? res.sent} script(s) sent to ${res.email || 'your email'}`);
+                        } catch (err: any) { showError(err.message || 'Failed to email script backups'); }
+                        finally { setBackupEmailLoading(false); }
+                      }} disabled={backupEmailLoading} variant="outline">
+                        {backupEmailLoading ? <Loader2 className="animate-spin mr-2" size={16} /> : <Mail size={16} className="mr-2" />}
+                        Email All Script Backups
+                      </Button>
+                    </div>
+
+                    <div className="border-t pt-6 space-y-4">
+                      <h3 className="font-semibold">Data Export (Article 20)</h3>
+                      <p className="text-sm text-muted-foreground">Download a JSON file containing all your account data, scripts, characters, and collaboration history.</p>
+                      <Button onClick={async () => {
+                        setExportLoading(true);
+                        try {
+                          const res = await fetch('/api/gdpr/export', {
+                            headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+                          });
+                          if (!res.ok) throw new Error('Export failed');
+                          const blob = await res.blob();
+                          const url = URL.createObjectURL(blob);
+                          const a = document.createElement('a'); a.href = url; a.download = 'scriptflow-data-export.json'; a.click();
+                          URL.revokeObjectURL(url);
+                          showSuccess('Data exported successfully');
+                        } catch (err: any) { showError(err.message || 'Export failed'); }
+                        finally { setExportLoading(false); }
+                      }} disabled={exportLoading} variant="outline">
+                        {exportLoading ? <Loader2 className="animate-spin mr-2" size={16} /> : <Download size={16} className="mr-2" />}
+                        Download My Data
+                      </Button>
+                    </div>
+
+                    <div className="border-t pt-6 space-y-4">
+                      <h3 className="font-semibold text-destructive">Delete Account (Article 17)</h3>
+                      <p className="text-sm text-muted-foreground">Permanently erase your account and all associated data — scripts, characters, storyboards, collaborators. This cannot be undone.</p>
+                      <div className="space-y-2">
+                        <Label htmlFor="delete-confirm" className="text-sm">Type <code className="bg-muted px-1 rounded font-mono">DELETE</code> to confirm</Label>
+                        <Input id="delete-confirm" placeholder="DELETE" value={deleteConfirm} onChange={(e) => setDeleteConfirm(e.target.value)} />
+                      </div>
+                      <Button variant="destructive" onClick={async () => {
+                        if (deleteConfirm !== 'DELETE') return;
+                        setDeleting(true);
+                        try {
+                          const res = await fetch('/api/gdpr/delete-account', {
+                            method: 'DELETE',
+                            headers: { 'Authorization': `Bearer ${localStorage.getItem('token')}` },
+                          });
+                          if (!res.ok) throw new Error(await res.text());
+                          setDeletionSuccess(true);
+                          setTimeout(() => window.location.reload(), 2000);
+                        } catch (err: any) { showError(err.message || 'Delete failed'); setDeleting(false); }
+                      }} disabled={deleteConfirm !== 'DELETE' || deleting}>
+                        {deleting ? <Loader2 className="animate-spin mr-2" size={16} /> : <Trash2 size={16} className="mr-2" />}
+                        Permanently Delete My Account
+                      </Button>
+                      {deletionSuccess && (
+                        <p className="text-green-600 text-sm">Account deletion requested. You will be logged out shortly.</p>
+                      )}
+                    </div>
+                  </CardContent>
+                </Card>
+              </TabsContent>
+
               {/* ==================== AI ==================== */}
                             <TabsContent value="ai" className="space-y-6">
                 {/* Admin Model Switching - Only for Charles */}
@@ -712,7 +973,7 @@ const Profile = () => {
                       <div className="flex items-center justify-between p-3 bg-muted/50 rounded-lg">
                         <div>
                           <p className="text-xs text-muted-foreground">Current Model</p>
-                          <p className="text-sm font-bold">{globalModel === 'k2think' ? 'K2-Think (Primary)' : globalModel === 'nvidia' ? 'NVIDIA Kimi-K2.5' : 'NVIDIA Qwen-3.5'}</p>
+                          <p className="text-sm font-bold">{globalModel === 'k2-horizon' || globalModel === 'k2think' ? 'IFM K2-Horizon (Primary)' : globalModel === 'nvidia' ? 'NVIDIA Kimi-K2.5' : globalModel === 'nvidia-fallback' ? 'NVIDIA Qwen-3.5' : 'IFM K2-Horizon (Primary)'}</p>
                         </div>
                         <div className="h-2 w-2 rounded-full bg-green-500 animate-pulse" title="Active" />
                       </div>
@@ -721,7 +982,7 @@ const Profile = () => {
                           <SelectValue placeholder="Select model" />
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="k2think">K2-Think (Primary)</SelectItem>
+                          <SelectItem value="k2-horizon">IFM K2-Horizon (Primary)</SelectItem>
                           <SelectItem value="nvidia">NVIDIA Kimi-K2.5</SelectItem>
                           <SelectItem value="nvidia-fallback">NVIDIA Qwen-3.5</SelectItem>
                         </SelectContent>
@@ -764,6 +1025,88 @@ const Profile = () => {
                         <li className="flex items-center gap-2"><span className="h-1.5 w-1.5 rounded-full bg-amber-500" /> Character Chat — workshop dialogue in-character</li>
                         <li className="flex items-center gap-2"><span className="h-1.5 w-1.5 rounded-full bg-rose-500" /> Production Overseer — full script analysis and pacing</li>
                       </ul>
+                    </div>
+
+                    <div className="rounded-lg border p-4 bg-muted/30 space-y-3">
+                      <p className="text-sm font-semibold">Provider Selection</p>
+                      <p className="text-xs text-muted-foreground">
+                        Choose an open and free AI provider. No ChatGPT or proprietary models.
+                      </p>
+                      <div className="space-y-2">
+                        <Label htmlFor="ai-provider-select">Provider</Label>
+                        <Select value={aiProvider} onValueChange={(value) => setAiProvider(value as AIProvider)}>
+                          <SelectTrigger>
+                            <SelectValue placeholder="Select provider" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="server">ScriptFlow AI (Built-in, Free)</SelectItem>
+                            <SelectItem value="nvidia">NVIDIA NIM (Open Models: Qwen, Llama)</SelectItem>
+                            <SelectItem value="custom">Custom API (Ollama, LM Studio, etc.)</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      {aiProvider === 'custom' && (
+                        <div className="space-y-2">
+                          <Label htmlFor="custom-base-url">Base URL</Label>
+                          <Input
+                            id="custom-base-url"
+                            placeholder="http://localhost:11434/v1"
+                            value={customBaseUrl}
+                            onChange={(e) => setCustomBaseUrl(e.target.value)}
+                          />
+                        </div>
+                      )}
+                      {(aiProvider !== 'server' && aiProvider !== 'custom') && (
+                        <div className="space-y-2">
+                          <Label htmlFor="ai-key-input">API Key</Label>
+                          <div className="relative">
+                            <Input
+                              id="ai-key-input"
+                              type={showKey ? 'text' : 'password'}
+                              placeholder="sk-..."
+                              value={aiKeyInput}
+                              onChange={(e) => setAiKeyInput(e.target.value)}
+                            />
+                            <Button
+                              variant="outline"
+                              size="icon"
+                              onClick={() => setShowKey(!showKey)}
+                              className="absolute right-2 top-1/2 -translate-y-1/2"
+                            >
+                              {showKey ? <EyeOff size={16} /> : <Eye size={16} />}
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                      <div className="space-y-2">
+                        <Label htmlFor="ai-model-input">Model</Label>
+                        <Input
+                          id="ai-model-input"
+                          placeholder="e.g. qwen/qwen3.5-122b-a10b"
+                          value={aiModel}
+                          onChange={(e) => setAiModel(e.target.value)}
+                        />
+                      </div>
+                      <div className="flex gap-2">
+                        <Button onClick={handleSaveKey} disabled={loadingKey}>
+                          {loadingKey ? <Loader2 className="animate-spin mr-2" size={16} /> : null}
+                          Save Provider
+                        </Button>
+                        <Button variant="outline" onClick={handleTestKey} disabled={testingKey}>
+                          {testingKey ? <Loader2 className="animate-spin mr-2" size={16} /> : null}
+                          Test
+                        </Button>
+                        <Button variant="destructive" onClick={handleRemoveKey} disabled={aiProvider === 'server' || !hasKey}>
+                          Remove
+                        </Button>
+                      </div>
+                      {testResult && (
+                        <div className={`p-3 rounded-lg text-sm ${
+                          testResult === 'success' ? 'bg-green-50 dark:bg-green-900/20 text-green-700 dark:text-green-400 border border-green-200 dark:border-green-800' : 'bg-red-50 dark:bg-red-900/20 text-red-700 dark:text-red-400 border border-red-200 dark:border-red-800'
+                        }`}>
+                          {testResult === 'success' ? '✅ API key is valid' : '❌ API key is invalid or expired'}
+                        </div>
+                      )}
                     </div>
                   </CardContent>
                 </Card>

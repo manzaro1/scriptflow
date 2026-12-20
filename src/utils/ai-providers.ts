@@ -1,9 +1,9 @@
 /**
  * AI Provider Configuration
- * Supports multiple AI providers including Google Gemini, OpenAI, Anthropic, and custom APIs
+ * Supports open and free AI models — no proprietary provider restrictions.
  */
 
-export type AIProvider = 'server' | 'gemini' | 'openai' | 'anthropic' | 'custom' | 'k2think' | 'nvidia';
+export type AIProvider = 'server' | 'gemini' | 'custom' | 'k2horizon' | 'nvidia';
 
 export interface AIProviderConfig {
   provider: AIProvider;
@@ -41,38 +41,20 @@ export const AI_PROVIDERS: ProviderInfo[] = [
     requiresApiKey: true,
   },
   {
-    id: 'k2think',
-    name: 'K2-Think',
-    description: 'K2-Think reasoning model',
-    defaultModel: 'MBZUAI-IFM/K2-Think-v2',
-    models: ['MBZUAI-IFM/K2-Think-v2'],
-    baseUrl: 'https://build-api.k2think.ai/v1',
+    id: 'k2horizon',
+    name: 'IFM K2-Horizon',
+    description: 'IFM K2-Horizon reasoning model (recent K2)',
+    defaultModel: 'IFM/K2-Horizon-375B-A23B',
+    models: ['IFM/K2-Horizon-375B-A23B'],
+    baseUrl: 'https://api.ifm.ai/v1',
     requiresApiKey: true,
   },
   {
     id: 'gemini',
     name: 'Google Gemini',
-    description: 'Google\'s Gemini AI models',
+    description: "Google's Gemini AI models",
     defaultModel: 'gemini-2.0-flash',
     models: ['gemini-2.0-flash', 'gemini-2.0-flash-lite', 'gemini-1.5-pro', 'gemini-1.5-flash'],
-    requiresApiKey: true,
-  },
-  {
-    id: 'openai',
-    name: 'OpenAI',
-    description: 'OpenAI GPT models',
-    defaultModel: 'gpt-4o',
-    models: ['gpt-4o', 'gpt-4o-mini', 'gpt-4-turbo', 'gpt-3.5-turbo'],
-    baseUrl: 'https://api.openai.com/v1',
-    requiresApiKey: true,
-  },
-  {
-    id: 'anthropic',
-    name: 'Anthropic Claude',
-    description: 'Anthropic Claude models',
-    defaultModel: 'claude-sonnet-4-20250514',
-    models: ['claude-sonnet-4-20250514', 'claude-4-opus-20250514', 'claude-3.5-sonnet', 'claude-3-haiku'],
-    baseUrl: 'https://api.anthropic.com/v1',
     requiresApiKey: true,
   },
   {
@@ -102,35 +84,26 @@ export const DEFAULT_AI_CONFIG: AIProviderConfig = {
 };
 
 /**
- * Load AI configuration from localStorage.
- * Ensures server provider is used if no valid config exists.
+ * Load AI configuration.
+ *
+ * ScriptFlow now ships a single built-in AI ("ScriptFlow AI") that runs
+ * server-side, so API keys never touch the browser. Any legacy provider
+ * config saved by older versions (k2think/k2horizon, nvidia, gemini) is ignored and routed to the server. A custom OpenAI-compatible
+ * endpoint is still honoured for self-hosters.
  */
 export const loadAIConfig = (): AIProviderConfig => {
   try {
     const saved = localStorage.getItem('ai_provider_config');
     if (saved) {
       const parsed = JSON.parse(saved);
-      // Validate the config has a valid provider
-      if (parsed.provider && ['server', 'k2think', 'nvidia', 'gemini', 'openai', 'anthropic', 'custom'].includes(parsed.provider)) {
-        // If provider is server, no key needed - always valid
-        if (parsed.provider === 'server') {
-          return { provider: 'server', apiKey: '', model: '' };
-        }
-        // For other providers, ensure apiKey exists (or baseUrl for custom)
-        if (parsed.provider === 'custom' && parsed.baseUrl) {
-          return parsed;
-        }
-        if (parsed.apiKey) {
-          return parsed;
-        }
-        // Invalid config (missing key) - fall back to server
-        return { provider: 'server', apiKey: '', model: '' };
+      if (parsed?.provider === 'custom' && parsed.baseUrl) {
+        return parsed;
       }
     }
   } catch (e) {
     console.error('Failed to load AI config:', e);
   }
-  return { ...DEFAULT_AI_CONFIG };
+  return { provider: 'server', apiKey: '', model: '' };
 };
 
 /**
@@ -182,32 +155,6 @@ export const testAPIKey = async (
           }
         );
         return res.ok;
-      }
-      
-      case 'openai': {
-        const res = await fetch('https://api.openai.com/v1/models', {
-          headers: {
-            'Authorization': `Bearer ${apiKey}`,
-          },
-        });
-        return res.ok;
-      }
-      
-      case 'anthropic': {
-        const res = await fetch('https://api.anthropic.com/v1/messages', {
-          method: 'POST',
-          headers: {
-            'x-api-key': apiKey,
-            'anthropic-version': '2023-06-01',
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            model: 'claude-3-haiku-20240307',
-            max_tokens: 1,
-            messages: [{ role: 'user', content: 'Hi' }],
-          }),
-        });
-        return res.ok || res.status === 400; // 400 means valid key but wrong request
       }
       
       case 'custom': {

@@ -93,9 +93,16 @@ CRITICAL: Return ONLY valid JSON. No markdown fences.`,
     }
 
     const parsed = extractJSONFromResponse(text);
-    if (parsed && !Array.isArray(parsed)) {
-      setProfile(parsed);
-      setCache(prev => ({ ...prev, [name]: parsed }));
+    let profileData: any = null;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      profileData = parsed.profile || parsed.casting || parsed.result || parsed;
+      if (Array.isArray(profileData)) profileData = profileData[0] || null;
+    } else if (Array.isArray(parsed) && parsed.length > 0 && typeof parsed[0] === 'object') {
+      profileData = parsed[0];
+    }
+    if (profileData && !Array.isArray(profileData)) {
+      setProfile(profileData);
+      setCache(prev => ({ ...prev, [name]: profileData }));
     } else {
       console.error('[CastingSuggestions] Failed to parse:', text?.substring(0, 200));
       showError("Failed to parse casting results. Please try again.");

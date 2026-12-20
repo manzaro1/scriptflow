@@ -18,7 +18,8 @@ import {
   Minimize2,
   Info,
   Layers,
-  Focus
+  Focus,
+  Film
 } from 'lucide-react';
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -44,6 +45,7 @@ export interface StoryboardRow {
   colorGrade: string;
   lighting: string;
   imageUrl?: string;
+  videoUrl?: string;
 }
 
 interface StoryboardViewProps {
@@ -51,9 +53,10 @@ interface StoryboardViewProps {
   data: StoryboardRow[];
   aspectRatio: '2.39:1' | '1.85:1' | '16:9';
   onRegenerateShot: (id: string, newPrompt?: string) => void;
+  onGenerateVideo?: (id: string) => void;
 }
 
-const StoryboardView = ({ title, data, aspectRatio, onRegenerateShot }: StoryboardViewProps) => {
+const StoryboardView = ({ title, data, aspectRatio, onRegenerateShot, onGenerateVideo }: StoryboardViewProps) => {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editPrompt, setEditPrompt] = useState("");
 
@@ -182,6 +185,15 @@ const StoryboardView = ({ title, data, aspectRatio, onRegenerateShot }: Storyboa
                                 alt="Production Shot"
                                 className="w-full h-full object-cover transition-all duration-1000 group-hover/img:scale-105"
                               />
+                              {row.videoUrl ? (
+                                <video
+                                  src={row.videoUrl}
+                                  className="w-full h-full object-cover"
+                                  controls
+                                  playsInline
+                                  muted
+                                />
+                              ) : null}
                               {/* Cinematic vignette overlay */}
                               <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_center,transparent_50%,rgba(0,0,0,0.4)_100%)] pointer-events-none" />
                             </>
@@ -192,7 +204,16 @@ const StoryboardView = ({ title, data, aspectRatio, onRegenerateShot }: Storyboa
                             </div>
                           )}
                           
-                          <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent opacity-0 group-hover/img:opacity-100 transition-opacity duration-300 flex items-end p-4">
+                          <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent opacity-0 group-hover/img:opacity-100 transition-opacity duration-300 flex items-end p-4 gap-2">
+                            {onGenerateVideo && (
+                              <button
+                                onClick={() => onGenerateVideo(row.id)}
+                                className="bg-orange-600 hover:bg-orange-700 p-2 rounded-full transition-all shadow-xl"
+                                title="Generate Video"
+                              >
+                                <Film size={16} className="text-white" />
+                              </button>
+                            )}
                             <button 
                               onClick={() => onRegenerateShot(row.id)}
                               className="bg-orange-600 hover:bg-orange-700 p-2 rounded-full transition-all shadow-xl"

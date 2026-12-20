@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Film } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { useAuth } from "@/hooks/use-auth";
@@ -10,12 +10,15 @@ import { Button } from '@/components/ui/button';
 const AuthPage = () => {
   const navigate = useNavigate();
   const { isAuthenticated } = useAuth();
+  const [searchParams] = useSearchParams();
+  const redirect = searchParams.get('redirect');
+  const safeRedirect = redirect?.startsWith('/') && !redirect.startsWith('//') ? redirect : '/dashboard';
 
   useEffect(() => {
     if (isAuthenticated) {
-      navigate('/dashboard');
+      navigate(safeRedirect, { replace: true });
     }
-  }, [isAuthenticated, navigate]);
+  }, [isAuthenticated, navigate, safeRedirect]);
 
   return (
     <div className="min-h-screen flex items-center justify-center bg-muted/40 p-4">
@@ -33,7 +36,7 @@ const AuthPage = () => {
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          <Button className="w-full" onClick={() => navigate('/login')}>
+          <Button className="w-full" onClick={() => navigate(`/login${redirect ? `?redirect=${encodeURIComponent(safeRedirect)}` : ''}`)}>
             Sign In / Create Account
           </Button>
         </CardContent>

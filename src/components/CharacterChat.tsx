@@ -1,15 +1,13 @@
 "use client";
 
 import React, { useState, useRef, useEffect } from 'react';
-import { Send, Loader2, BrainCircuit, ArrowLeft, Copy } from 'lucide-react';
+import { Send, Loader2, ArrowLeft, Copy } from 'lucide-react';
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { showSuccess, showError } from "@/utils/toast";
-import { callAIFunction, hasGeminiKey } from "@/utils/ai";
-import NoApiKeyPrompt from "@/components/NoApiKeyPrompt";
+import { callAIFunction } from "@/utils/ai";
 
 interface ScriptBlock {
   id: string;
@@ -42,27 +40,41 @@ const CharacterChat = ({ characterName, scriptBlocks, onBack }: CharacterChatPro
   const scrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    const el = scrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
     }
-  }, [messages]);
+  }, [messages, isResponding]);
+
+  const normalizeName = (raw: string) =>
+    String(raw || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/\s*\((?:V\.?O\.?|O\.?S\.?|CONT'?D|CONTINUED|VOICEOVER|OFFSCREEN|ON\s*SCREEN)\)\s*$/i, '')
+      .replace(/:$/, '')
+      .trim()
+      .toUpperCase();
 
   // Extract this character's dialogue from the script
   const getCharacterDialogue = (): { scene: string; line: string }[] => {
     const dialogueLines: { scene: string; line: string }[] = [];
     let currentScene = 'Unknown Scene';
+    const target = normalizeName(characterName);
 
     for (let i = 0; i < scriptBlocks.length; i++) {
       const block = scriptBlocks[i];
       if (block.type === 'slugline') {
-        currentScene = block.content;
+        currentScene = block.content || 'Unknown Scene';
       }
-      if (block.type === 'character' && block.content.toUpperCase() === characterName.toUpperCase()) {
+      if (block.type === 'character' && normalizeName(block.content) === target) {
         // Next block(s) should be their dialogue
         for (let j = i + 1; j < scriptBlocks.length; j++) {
           if (scriptBlocks[j].type === 'dialogue') {
-            dialogueLines.push({ scene: currentScene, line: scriptBlocks[j].content });
-          } else if (scriptBlocks[j].type !== 'parenthetical') {
+            const line = String(scriptBlocks[j].content || '').trim();
+            if (line) dialogueLines.push({ scene: currentScene, line });
+          } else if (scriptBlocks[j].type === 'parenthetical') {
+            continue;
+          } else {
             break;
           }
         }
@@ -86,28 +98,49 @@ const CharacterChat = ({ characterName, scriptBlocks, onBack }: CharacterChatPro
     setInput('');
     setIsResponding(true);
 
-    const { data, error } = await callAIFunction('ai-character-chat', {
-      characterName,
-      userMessage: messageToSend,
-      characterDialogue: getCharacterDialogue(),
-      conversationHistory: updatedMessages.map(m => ({ role: m.role, content: m.content })),
-    });
+    try {
+      const { data, error } = await callAIFunction('ai-character-chat', {
+        characterName,
+        userMessage: messageToSend,
+        characterDialogue: getCharacterDialogue(),
+        conversationHistory: updatedMessages.map(m => ({ role: m.role, content: m.content })),
+      });
 
-    setIsResponding(false);
-
-    if (error) {
-      if (error !== 'NO_API_KEY') {
-        showError(error);
+      if (error) {
+        if (error !== 'NO_API_KEY') {
+          showError(error);
+        }
+        setMessages(prev => [...prev, {
+          id: (Date.now() + 1).toString(),
+          role: 'character',
+          content: `Sorry, I couldn't respond right now. (${error || 'AI request failed'})`,
+        }]);
+        return;
       }
-      return;
-    }
 
-    if (data?.response) {
+      if (data?.response) {
+        setMessages(prev => [...prev, {
+          id: (Date.now() + 1).toString(),
+          role: 'character',
+          content: data.response,
+        }]);
+      } else {
+        setMessages(prev => [...prev, {
+          id: (Date.now() + 1).toString(),
+          role: 'character',
+          content: 'Sorry, I got an empty response. Try sending that again.',
+        }]);
+      }
+    } catch (e: any) {
+      const msg = e?.message || 'Character chat failed';
+      showError(msg);
       setMessages(prev => [...prev, {
         id: (Date.now() + 1).toString(),
         role: 'character',
-        content: data.response,
+        content: `Sorry, I couldn't respond right now. (${msg})`,
       }]);
+    } finally {
+      setIsResponding(false);
     }
   };
 
@@ -116,17 +149,9 @@ const CharacterChat = ({ characterName, scriptBlocks, onBack }: CharacterChatPro
     showSuccess("Copied to clipboard");
   };
 
-  if (!hasGeminiKey()) {
-    return (
-      <div className="h-full flex items-center justify-center p-4">
-        <NoApiKeyPrompt />
-      </div>
-    );
-  }
-
   return (
-    <div className="flex flex-col h-full overflow-hidden">
-      <div className="p-3 border-b bg-muted/30 flex items-center gap-2">
+    <div className="flex flex-col h-full min-h-0 overflow-hidden">
+      <div className="p-3 border-b bg-muted/30 flex items-center gap-2 shrink-0">
         <Button variant="ghost" size="icon" className="h-7 w-7 shrink-0" onClick={onBack}>
           <ArrowLeft size={14} />
         </Button>
@@ -142,8 +167,8 @@ const CharacterChat = ({ characterName, scriptBlocks, onBack }: CharacterChatPro
         </div>
       </div>
 
-      <ScrollArea className="flex-1 p-3" ref={scrollRef}>
-        <div className="space-y-3">
+      <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-3" style={{ WebkitOverflowScrolling: 'touch' } as any}>
+        <div className="space-y-3 pb-2">
           {messages.map((msg) => (
             <div
               key={msg.id}
@@ -176,9 +201,9 @@ const CharacterChat = ({ characterName, scriptBlocks, onBack }: CharacterChatPro
             </div>
           )}
         </div>
-      </ScrollArea>
+      </div>
 
-      <div className="p-3 border-t">
+      <div className="p-3 border-t shrink-0 bg-background">
         <div className="flex gap-2">
           <Input
             placeholder={`Talk to ${characterName}...`}

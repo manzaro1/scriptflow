@@ -1,51 +1,49 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import Navbar from "@/components/Navbar";
 import Sidebar from "@/components/Sidebar";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   Film,
-  Camera,
   RefreshCw,
   ArrowLeft,
+  ArrowRight,
   Download,
   Wand2,
-  Image,
-  Copy,
-  Check,
-  Users,
-  MapPin,
-  Palette,
-  Clock,
-  Volume2,
-  Edit,
-  Trash2,
+  Layout,
   Play,
   Loader2,
   FileText,
   Sparkles,
-  ArrowRight,
 } from 'lucide-react';
 import { showSuccess, showError, showLoading, dismissToast } from "@/utils/toast";
 import { api } from "@/lib/api";
-import type { StoryboardOutput, StoryboardScene, StoryboardShot, CharacterConsistencySheet, EnvironmentLock } from "@/types/storyboard";
-
-const ASPECT_RATIOS = [
-  { id: '2.39:1', name: '2.39:1 (Anamorphic)', width: 1920, height: 800 },
-  { id: '1.85:1', name: '1.85:1 (Flat)', width: 1920, height: 1038 },
-  { id: '16:9', name: '16:9 (HD)', width: 1920, height: 1080 },
-];
+import { Switch } from "@/components/ui/switch";
+import { SAMPLE_STORYBOARD } from "@/lib/sample-storyboard";
+import { generateStoryboardPDF, storyboardToPlainText } from "@/utils/storyboard-pdf";
+import StoryboardGridSheet from "@/components/StoryboardGridSheet";
+import StoryboardStats from "@/components/storyboard/StoryboardStats";
+import StoryboardEmptyState from "@/components/storyboard/StoryboardEmptyState";
+import RenderStatusBar from "@/components/storyboard/RenderStatusBar";
+import SceneCard from "@/components/storyboard/SceneCard";
+import {
+  CharactersPanel,
+  EnvironmentsPanel,
+  ScriptPanel,
+  ExecutionPanel,
+} from "@/components/storyboard/StoryboardPanels";
+import type { StoryboardOutput, StoryboardScene, StoryboardShot } from "@/types/storyboard";
 
 const StoryboardPage = () => {
   const { scriptId } = useParams<{ scriptId: string }>();
   const navigate = useNavigate();
-  
+
   const [scripts, setScripts] = useState<any[]>([]);
   const [storyboards, setStoryboards] = useState<any[]>([]);
   const [storyboard, setStoryboard] = useState<StoryboardOutput | null>(null);
@@ -55,12 +53,22 @@ const StoryboardPage = () => {
   const [copiedPrompt, setCopiedPrompt] = useState<string | null>(null);
   const [expandedScenes, setExpandedScenes] = useState<Set<string>>(new Set());
   const [regeneratingShots, setRegeneratingShots] = useState<Set<string>>(new Set());
+  const [isSample, setIsSample] = useState(false);
+  const [forceGrid, setForceGrid] = useState(false);
+  const [generateImages, setGenerateImages] = useState(true);
+  const [imageProgress, setImageProgress] = useState<{ done: number; total: number } | null>(null);
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
 
-  // Fetch scripts list on mount (when no scriptId)
   useEffect(() => {
     if (!scriptId) {
+      setIsSample(false);
       fetchScripts();
+    } else if (scriptId === 'sample') {
+      setIsSample(true);
+      setStoryboard(SAMPLE_STORYBOARD);
+      setLoading(false);
     } else {
+      setIsSample(false);
       fetchStoryboard();
     }
   }, [scriptId]);
@@ -70,13 +78,12 @@ const StoryboardPage = () => {
     try {
       const scriptData = await api.getScripts();
       setScripts(scriptData || []);
-      
-      // Fetch storyboards for each script
-      const token = localStorage.getItem('scriptflow_token');
+
+      const token = api.getToken();
       const sbPromises = (scriptData || []).map(async (s: any) => {
         try {
           const res = await fetch(`/api/storyboard/${s.id}`, {
-            headers: { 'Authorization': `Bearer ${token}` }
+            headers: token ? { 'Authorization': `Bearer ${token}` } : {}
           });
           if (res.ok) {
             const data = await res.json();
@@ -85,7 +92,7 @@ const StoryboardPage = () => {
         } catch {}
         return { scriptId: s.id, storyboards: [] };
       });
-      
+
       const sbResults = await Promise.all(sbPromises);
       const sbMap = new Map(sbResults.map(r => [r.scriptId, r.storyboards]));
       setStoryboards(sbMap as any);
@@ -98,40 +105,152 @@ const StoryboardPage = () => {
 
   const fetchStoryboard = async () => {
     if (!scriptId) return;
-    
+
     setLoading(true);
     try {
+      const token = api.getToken();
       const res = await fetch(`/api/storyboard/${scriptId}`, {
-        headers: { 'Authorization': `Bearer ${localStorage.getItem('scriptflow_token')}` }
+        headers: token ? { 'Authorization': `Bearer ${token}` } : {}
       });
-      
+
       if (res.ok) {
         const data = await res.json();
-        if (data.length > 0) {
-          // Get the most recent storyboard
-          const latest = data[0];
-          setStoryboard(typeof latest.data === 'string' ? JSON.parse(latest.data) : latest.data);
+        if (Array.isArray(data) && data.length > 0) {
+          const parsed = data
+            .map((r: any) => {
+              try {
+                const payload = typeof r?.data === 'string' ? JSON.parse(r.data) : r?.data;
+                return payload ? { ...r, data: payload } : null;
+              } catch (parseErr) {
+                console.error('Skipping malformed storyboard record:', parseErr, r?.id);
+                return null;
+              }
+            })
+            .filter(Boolean) as any[];
+
+          const full = parsed.find((r: any) => r.data?.storyboard?.length);
+          const grid = parsed.find((r: any) => r.data?.type === 'grid');
+          if (full) {
+            setStoryboard({ ...full.data, storyboardId: full.id });
+          } else if (grid) {
+            setForceGrid(true);
+          } else if (data.length > 0 && parsed.length === 0) {
+            showError('Saved storyboard data is malformed. Please regenerate the storyboard.');
+          }
         }
+      } else {
+        const err = await res.json().catch(() => ({}));
+        if (err?.error) showError(err.error);
       }
     } catch (err) {
       console.error('Failed to fetch storyboard:', err);
+      showError('Failed to load storyboard.');
     } finally {
       setLoading(false);
     }
   };
 
+  const updateShotInState = (shotId: string, patch: Partial<StoryboardShot>) => {
+    setStoryboard(prev => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        storyboard: prev.storyboard?.map(scene => ({
+          ...scene,
+          shots: scene.shots?.map(sh => sh.id === shotId ? { ...sh, ...patch } : sh)
+        }))
+      };
+    });
+  };
+
+  const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+  const FRAME_GAP_MS = 52000;
+  const lastImageStartRef = useRef(0);
+
+  const requestShotImage = async (
+    shot: StoryboardShot,
+    storyboardId?: string,
+  ): Promise<string> => {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const token = api.getToken();
+      const res = await fetch('/api/storyboard/regenerate-image', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+        },
+        body: JSON.stringify({
+          shotId: shot.id,
+          prompt: shot.imagePrompt || shot.description,
+          storyboardId,
+          aspectRatio: shot.aspectRatio,
+        })
+      });
+      if (res.status === 429) {
+        const body = await res.json().catch(() => ({}));
+        await sleep(Math.max((body.retryAfterSeconds || 50) * 1000 + 4000, 8000));
+        continue;
+      }
+      if (!res.ok) throw new Error('Failed to generate image');
+      const { imageUrl, note } = await res.json();
+      if (!imageUrl) throw new Error(note || 'Image provider unavailable — check AI/image config or try again later.');
+      return imageUrl;
+    }
+    throw new Error('Image provider rate limited');
+  };
+
+  const generateImagesForStoryboard = async (data: StoryboardOutput) => {
+    const shots: StoryboardShot[] = (data.storyboard || [])
+      .flatMap(s => s.shots || [])
+      .filter(sh => !sh.imageUrl)
+      .slice(0, 24);
+
+    if (shots.length === 0) return;
+
+    setImageProgress({ done: 0, total: shots.length });
+    let done = 0;
+
+    for (const shot of shots) {
+      const wait = lastImageStartRef.current + FRAME_GAP_MS - Date.now();
+      if (wait > 0) {
+        setImageProgress({ done, total: shots.length });
+        await sleep(wait);
+      }
+      lastImageStartRef.current = Date.now();
+      setRegeneratingShots(prev => new Set(prev).add(shot.id));
+      try {
+        const imageUrl = await requestShotImage(shot, data.storyboardId);
+        updateShotInState(shot.id, { imageUrl, status: 'ready' });
+      } catch {
+        updateShotInState(shot.id, { status: 'error' });
+      } finally {
+        setRegeneratingShots(prev => { const n = new Set(prev); n.delete(shot.id); return n; });
+        done += 1;
+        setImageProgress({ done, total: shots.length });
+      }
+    }
+
+    setImageProgress(null);
+  };
+
   const handleGenerateStoryboard = async () => {
-    if (!scriptId) return;
-    
+    if (!scriptId || isSample) return;
+
+    if (storyboard?.storyboard?.length) {
+      const ok = window.confirm('A storyboard already exists for this script. Regenerate it with AI? This will create a new version.');
+      if (!ok) return;
+    }
+
     setIsRegenerating(true);
-    const toastId = showLoading("Generating storyboard with NVIDIA AI...");
-    
+    const toastId = showLoading("AI is designing your storyboard...");
+
     try {
+      const token = api.getToken();
       const res = await fetch('/api/storyboard/generate', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${localStorage.getItem('scriptflow_token')}`
+          ...(token ? { 'Authorization': `Bearer ${token}` } : {})
         },
         body: JSON.stringify({
           scriptId,
@@ -142,15 +261,24 @@ const StoryboardPage = () => {
           }
         })
       });
-      
+
       if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error || 'Failed to generate storyboard');
+        const err = await res.json().catch(() => ({}));
+        const details = err?.details ? ` ${String(err.details).slice(0, 180)}` : '';
+        throw new Error((err?.error || `Failed to generate storyboard (${res.status})`) + details);
       }
-      
+
       const data = await res.json();
       setStoryboard(data);
-      showSuccess(`Generated ${data.totalScenes} scenes with ${data.totalShots} shots`);
+      if (data.storyboard?.[0]) {
+        setExpandedScenes(new Set([data.storyboard[0].id]));
+      }
+      showSuccess(`Storyboard ready: ${data.totalScenes} scenes, ${data.totalShots} shots`);
+
+      if (generateImages) {
+        showSuccess('Generating images in background...');
+        void generateImagesForStoryboard(data);
+      }
     } catch (err: any) {
       showError(err.message || 'Failed to generate storyboard');
     } finally {
@@ -161,43 +289,21 @@ const StoryboardPage = () => {
 
   const handleRegenerateShot = async (shotId: string) => {
     setRegeneratingShots(prev => new Set(prev).add(shotId));
-    
+
     try {
-      // Find the shot to regenerate
       const shot = storyboard?.storyboard
         ?.flatMap(s => s.shots || [])
         .find((sh: StoryboardShot) => sh.id === shotId);
-      
+
       if (!shot) throw new Error('Shot not found');
-      
-      // Call NVIDIA image generation
-      const res = await fetch('/api/storyboard/regenerate-image', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${localStorage.getItem('scriptflow_token')}`
-        },
-        body: JSON.stringify({ shotId, prompt: shot.imagePrompt })
-      });
-      
-      if (!res.ok) throw new Error('Failed to regenerate image');
-      
-      const { imageUrl } = await res.json();
-      
-      // Update the shot with new image URL
-      setStoryboard(prev => {
-        if (!prev) return prev;
-        return {
-          ...prev,
-          storyboard: prev.storyboard?.map(scene => ({
-            ...scene,
-            shots: scene.shots?.map(sh => 
-              sh.id === shotId ? { ...sh, imageUrl } : sh
-            )
-          }))
-        };
-      });
-      
+
+      const wait = lastImageStartRef.current + FRAME_GAP_MS - Date.now();
+      if (wait > 0) await sleep(wait);
+      lastImageStartRef.current = Date.now();
+
+      const imageUrl = await requestShotImage(shot, storyboard?.storyboardId);
+      updateShotInState(shotId, { imageUrl, status: 'ready' });
+
       showSuccess('Image regenerated');
     } catch (err: any) {
       showError(err.message || 'Failed to regenerate');
@@ -221,9 +327,9 @@ const StoryboardPage = () => {
     }
   };
 
-  const exportStoryboard = (format: 'json' | 'pdf') => {
+  const exportStoryboard = async (format: 'json' | 'pdf' | 'script') => {
     if (!storyboard) return;
-    
+
     if (format === 'json') {
       const blob = new Blob([JSON.stringify(storyboard, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
@@ -233,23 +339,59 @@ const StoryboardPage = () => {
       a.click();
       URL.revokeObjectURL(url);
       showSuccess('JSON exported');
+    } else if (format === 'script') {
+      try {
+        await navigator.clipboard.writeText(storyboardToPlainText(storyboard));
+        showSuccess('Storyboard script copied');
+      } catch {
+        showError('Failed to copy');
+      }
     } else {
-      showError('PDF export coming soon');
+      setIsExportingPdf(true);
+      const toastId = showLoading('Building PDF with storyboard frames...');
+      try {
+        await generateStoryboardPDF(storyboard);
+        showSuccess('PDF downloaded');
+      } catch (err: any) {
+        showError(err.message || 'PDF export failed');
+      } finally {
+        dismissToast(toastId);
+        setIsExportingPdf(false);
+      }
     }
   };
 
-  const getShotTypeColor = (type: string) => {
-    const colors: Record<string, string> = {
-      'wide': 'bg-blue-500/10 text-blue-400 border-blue-500/30',
-      'medium': 'bg-green-500/10 text-green-400 border-green-500/30',
-      'close-up': 'bg-orange-500/10 text-orange-400 border-orange-500/30',
-      'extreme-close-up': 'bg-red-500/10 text-red-400 border-red-500/30',
-      'drone': 'bg-purple-500/10 text-purple-400 border-purple-500/30',
-      'tracking': 'bg-cyan-500/10 text-cyan-400 border-cyan-500/30',
-      'over-shoulder': 'bg-yellow-500/10 text-yellow-400 border-yellow-500/30',
-      'pov': 'bg-pink-500/10 text-pink-400 border-pink-500/30',
-    };
-    return colors[type] || 'bg-gray-500/10 text-gray-400 border-gray-500/30';
+
+  const handleUpdateShotDescription = async (shotId: string, description: string) => {
+    if (!scriptId || isSample || !storyboard?.storyboardId) return;
+    // Optimistic update
+    setStoryboard(prev => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        storyboard: prev.storyboard?.map(scene => ({
+          ...scene,
+          shots: scene.shots?.map(sh => sh.id === shotId ? { ...sh, description } : sh)
+        }))
+      };
+    });
+    // Find scene
+    const scene = storyboard.storyboard?.find(sc => sc.shots?.some(sh => sh.id === shotId));
+    if (!scene) return;
+    try {
+      const token = api.getToken();
+      await fetch(`/api/storyboard/${storyboard.storyboardId}/scene/${scene.id}/shot/${shotId}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+        },
+        body: JSON.stringify({ description })
+      });
+      showSuccess('Shot updated');
+    } catch {
+      showError('Failed to save shot');
+    }
   };
 
   const toggleScene = (sceneId: string) => {
@@ -260,6 +402,22 @@ const StoryboardPage = () => {
       return next;
     });
   };
+
+  const toggleAllScenes = () => {
+    if (!storyboard?.storyboard) return;
+    setExpandedScenes(prev =>
+      prev.size === storyboard.storyboard!.length
+        ? new Set()
+        : new Set(storyboard.storyboard!.map(s => s.id))
+    );
+  };
+
+  const allScenesExpanded = !!storyboard?.storyboard?.length &&
+    expandedScenes.size === storyboard.storyboard.length;
+
+  const missingFrames = (storyboard?.storyboard || [])
+    .flatMap(s => s.shots || [])
+    .filter(sh => !sh.imageUrl).length;
 
   // Script Selection View (when no scriptId)
   if (!scriptId) {
@@ -277,9 +435,13 @@ const StoryboardPage = () => {
                     Storyboards
                   </h1>
                   <p className="text-muted-foreground mt-1">
-                    Generate AI-powered production blueprints for your scripts
+                    Pick a script — AI designs the storyboard, frame by frame
                   </p>
                 </div>
+                <Button variant="outline" onClick={() => navigate('/storyboard/sample')}>
+                  <Play className="w-4 h-4 mr-2" />
+                  View Sample Storyboard
+                </Button>
               </header>
 
               {loading ? (
@@ -304,31 +466,31 @@ const StoryboardPage = () => {
                   {scripts.map((script) => {
                     const scriptStoryboards = (storyboards as any)?.get?.(script.id) || [];
                     const hasStoryboard = scriptStoryboards.length > 0;
-                    
+
                     return (
-                      <Card 
+                      <Card
                         key={script.id}
                         className="hover:border-primary/50 cursor-pointer transition-colors"
                         onClick={() => navigate(`/storyboard/${script.id}`)}
                       >
-                        <CardHeader className="pb-2">
+                        <div className="p-4 pb-2">
                           <div className="flex items-start justify-between">
-                            <CardTitle className="text-lg line-clamp-1">{script.title}</CardTitle>
+                            <h3 className="font-semibold text-lg line-clamp-1">{script.title}</h3>
                             {hasStoryboard && (
-                              <Badge variant="secondary" className="ml-2">
+                              <Badge variant="secondary" className="ml-2 shrink-0">
                                 <Sparkles className="w-3 h-3 mr-1" />
                                 Generated
                               </Badge>
                             )}
                           </div>
-                          <p className="text-sm text-muted-foreground">
+                          <p className="text-sm text-muted-foreground mt-1">
                             {script.author || 'No author'}
                           </p>
-                        </CardHeader>
-                        <CardContent>
+                        </div>
+                        <CardContent className="pt-2">
                           <div className="flex items-center justify-between">
                             <div className="text-sm text-muted-foreground">
-                              {hasStoryboard 
+                              {hasStoryboard
                                 ? `${scriptStoryboards[0]?.data?.totalScenes || 0} scenes • ${scriptStoryboards[0]?.data?.totalShots || 0} shots`
                                 : 'No storyboard yet'
                               }
@@ -367,398 +529,235 @@ const StoryboardPage = () => {
   return (
     <div className="min-h-screen bg-background flex flex-col">
       <Navbar />
-      <div className="flex flex-1">
+      <div className="flex flex-1 min-h-0">
         <Sidebar />
-        <main className="flex-1 overflow-hidden">
+        <main className="flex-1 flex flex-col min-w-0">
           {/* Header */}
-          <div className="border-b bg-card/50 backdrop-blur-sm sticky top-0 z-10">
-            <div className="px-6 py-4">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-4">
+          <div className="border-b bg-card/50 backdrop-blur-sm shrink-0">
+            <div className="px-4 md:px-6 py-3">
+              <div className="flex items-center justify-between gap-4 flex-wrap">
+                <div className="flex items-center gap-3 min-w-0">
                   <Button variant="ghost" size="icon" onClick={() => navigate(-1)}>
                     <ArrowLeft className="w-5 h-5" />
                   </Button>
-                  <div>
-                    <h1 className="text-2xl font-bold flex items-center gap-2">
-                      <Wand2 className="w-6 h-6 text-orange-500" />
+                  <div className="min-w-0">
+                    <h1 className="text-xl md:text-2xl font-bold flex items-center gap-2">
+                      <Wand2 className="w-6 h-6 text-orange-500 shrink-0" />
                       Storyboard
                     </h1>
-                    <p className="text-sm text-muted-foreground">
-                      {storyboard?.scriptTitle || 'Production Blueprint'}
+                    <p className="text-sm text-muted-foreground truncate">
+                      {isSample ? 'Sample production — Lake Malawi short' : storyboard?.scriptTitle || 'Production Blueprint'}
                     </p>
+                    <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                      {isSample && <Badge className="bg-orange-500/20 text-orange-500" variant="secondary">Sample</Badge>}
+                      {storyboard && <Badge variant="outline" className="text-[10px] uppercase tracking-wide">Professional storyboard</Badge>}
+                      {storyboard?.metadata?.estimatedDuration ? <Badge variant="secondary" className="text-[10px]">{storyboard.metadata.estimatedDuration}s est.</Badge> : null}
+                    </div>
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  <Button variant="outline" size="sm" onClick={() => exportStoryboard('json')}>
-                    <Download className="w-4 h-4 mr-2" />
-                    Export JSON
-                  </Button>
-                  <Button 
-                    onClick={handleGenerateStoryboard}
-                    disabled={isRegenerating}
-                    className="bg-gradient-to-r from-orange-600 to-amber-600"
-                  >
-                    {isRegenerating ? (
-                      <>
-                        <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-                        Generating...
-                      </>
-                    ) : (
-                      <>
-                        <RefreshCw className="w-4 h-4 mr-2" />
-                        {storyboard ? 'Regenerate' : 'Generate'}
-                      </>
-                    )}
-                  </Button>
+                <div className="flex items-center gap-2 flex-wrap">
+                  {!isSample && (
+                    <div className="flex items-center gap-2 mr-1">
+                      <Switch checked={generateImages} onCheckedChange={setGenerateImages} />
+                      <span className="text-sm text-muted-foreground">AI frames</span>
+                    </div>
+                  )}
+                  {storyboard && (
+                    <>
+                      <Button variant="outline" size="sm" onClick={() => exportStoryboard('script')}>
+                        <FileText className="w-4 h-4 mr-2" />
+                        Script
+                      </Button>
+                      <Button variant="outline" size="sm" onClick={() => exportStoryboard('json')}>
+                        <Download className="w-4 h-4 mr-2" />
+                        JSON
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => exportStoryboard('pdf')}
+                        disabled={isExportingPdf}
+                      >
+                        {isExportingPdf ? (
+                          <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                        ) : (
+                          <Download className="w-4 h-4 mr-2" />
+                        )}
+                        PDF
+                      </Button>
+                    </>
+                  )}
+                  {!isSample && (
+                    <Button
+                      onClick={handleGenerateStoryboard}
+                      disabled={isRegenerating}
+                      className="bg-gradient-to-r from-orange-600 to-amber-600"
+                    >
+                      {isRegenerating ? (
+                        <>
+                          <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                          Designing...
+                        </>
+                      ) : (
+                        <>
+                          <RefreshCw className="w-4 h-4 mr-2" />
+                          {storyboard ? 'Regenerate' : 'Generate'}
+                        </>
+                      )}
+                    </Button>
+                  )}
                 </div>
               </div>
             </div>
           </div>
 
-          {/* Content - Landscape Layout */}
-          <div className="h-[calc(100vh-120px)] overflow-hidden">
+          {/* Content */}
+          <div className="flex-1 min-h-0 overflow-hidden">
             {!storyboard ? (
-              <div className="h-full flex items-center justify-center">
-                <div className="text-center space-y-4">
-                  <div className="w-20 h-20 rounded-2xl bg-gradient-to-br from-orange-500 to-amber-500 flex items-center justify-center mx-auto">
-                    <Film className="w-10 h-10 text-white" />
+              forceGrid ? (
+                <div className="h-full overflow-y-auto p-4 md:p-6">
+                  <div className="mb-4">
+                    <Button variant="ghost" size="sm" onClick={() => setForceGrid(false)}>
+                      <ArrowLeft className="w-4 h-4 mr-2" />
+                      Back
+                    </Button>
                   </div>
-                  <h2 className="text-xl font-bold">No Storyboard Yet</h2>
-                  <p className="text-muted-foreground max-w-md">
-                    Generate a production blueprint with scene breakdowns, shot lists, and AI image prompts.
-                  </p>
-                  <Button 
-                    onClick={handleGenerateStoryboard}
-                    className="bg-gradient-to-r from-orange-600 to-amber-600"
-                  >
-                    <Wand2 className="w-4 h-4 mr-2" />
-                    Generate Storyboard
-                  </Button>
+                  <StoryboardGridSheet
+                    scriptId={isSample ? null : scriptId || null}
+                    scriptTitle="Untitled"
+                  />
                 </div>
-              </div>
+              ) : (
+                <StoryboardEmptyState
+                  isGenerating={isRegenerating}
+                  hasProgress={!!imageProgress}
+                  progressDone={imageProgress?.done || 0}
+                  progressTotal={imageProgress?.total || 0}
+                  onGenerate={handleGenerateStoryboard}
+                  onShowGrid={() => setForceGrid(true)}
+                  onShowSample={() => navigate('/storyboard/sample')}
+                />
+              )
             ) : (
               <Tabs value={activeTab} onValueChange={setActiveTab} className="h-full flex flex-col">
-                <div className="px-6 py-2 border-b bg-card/30">
+                <div className="px-4 md:px-6 py-2 border-b bg-card/30 overflow-x-auto">
                   <TabsList>
                     <TabsTrigger value="storyboard">Storyboard</TabsTrigger>
+                    <TabsTrigger value="grid">Grid Sheet</TabsTrigger>
+                    <TabsTrigger value="script">Script</TabsTrigger>
                     <TabsTrigger value="characters">Characters</TabsTrigger>
                     <TabsTrigger value="environments">Environments</TabsTrigger>
                     <TabsTrigger value="execution">Execution</TabsTrigger>
                   </TabsList>
                 </div>
 
-                <ScrollArea className="flex-1">
-                  {/* Storyboard Tab - Landscape Grid */}
-                  <TabsContent value="storyboard" className="p-6 m-0">
-                    <div className="space-y-6">
-                      {/* Stats */}
-                      <div className="grid grid-cols-4 gap-4">
-                        <Card className="bg-gradient-to-br from-blue-500/10 to-blue-500/5">
-                          <CardContent className="p-4">
-                            <div className="text-3xl font-black text-blue-500">{storyboard.totalScenes}</div>
-                            <div className="text-xs text-muted-foreground uppercase tracking-widest">Scenes</div>
-                          </CardContent>
-                        </Card>
-                        <Card className="bg-gradient-to-br from-orange-500/10 to-orange-500/5">
-                          <CardContent className="p-4">
-                            <div className="text-3xl font-black text-orange-500">{storyboard.totalShots}</div>
-                            <div className="text-xs text-muted-foreground uppercase tracking-widest">Shots</div>
-                          </CardContent>
-                        </Card>
-                        <Card className="bg-gradient-to-br from-green-500/10 to-green-500/5">
-                          <CardContent className="p-4">
-                            <div className="text-3xl font-black text-green-500">{storyboard.estimatedDuration}s</div>
-                            <div className="text-xs text-muted-foreground uppercase tracking-widest">Duration</div>
-                          </CardContent>
-                        </Card>
-                        <Card className="bg-gradient-to-br from-purple-500/10 to-purple-500/5">
-                          <CardContent className="p-4">
-                            <div className="text-3xl font-black text-purple-500">{storyboard.characterSheet?.length || 0}</div>
-                            <div className="text-xs text-muted-foreground uppercase tracking-widest">Characters</div>
-                          </CardContent>
-                        </Card>
+                <ScrollArea className="flex-1 min-h-0">
+                  {/* Storyboard Tab */}
+                  <TabsContent value="storyboard" className="m-0 bg-[#0b0c10] p-0 text-white">
+                    <div className="mx-auto max-w-[1680px] space-y-5 px-3 py-5 sm:px-5 md:px-7">
+                      <section className="border-b border-white/10 pb-4">
+                        <div className="flex flex-wrap items-end justify-between gap-4">
+                          <div className="min-w-0">
+                            <div className="mb-2 flex items-center gap-2 text-[10px] font-bold uppercase tracking-[0.2em] text-orange-300">
+                              <Film className="h-3.5 w-3.5" /> Scene-to-scene storyboard
+                            </div>
+                            <h2 className="truncate text-2xl font-black uppercase tracking-tight sm:text-3xl">{storyboard.scriptTitle || 'Untitled Production'}</h2>
+                            <p className="mt-1 text-[10px] font-medium uppercase tracking-[0.13em] text-white/40">
+                              {storyboard.estimatedDuration || 0} sec <span className="mx-1.5 text-white/20">·</span> {storyboard.totalShots || 0} frames <span className="mx-1.5 text-white/20">·</span> {storyboard.totalScenes || storyboard.storyboard?.length || 0} scenes <span className="mx-1.5 text-white/20">·</span> {storyboard.colorGradingStyle || 'Cinematic look'}
+                            </p>
+                          </div>
+                          {!isSample && <Button variant="outline" size="sm" className="border-white/15 bg-white/5 text-white/75 hover:bg-white/10 hover:text-white" onClick={toggleAllScenes}>{allScenesExpanded ? 'Collapse scenes' : 'Expand scenes'}</Button>}
+                        </div>
+                        {storyboard.storyboard?.length > 0 && (
+                          <nav aria-label="Storyboard scenes" className="mt-4 flex gap-1 overflow-x-auto pb-1">
+                            {storyboard.storyboard.map((scene: StoryboardScene) => (
+                              <button
+                                key={scene.id}
+                                type="button"
+                                onClick={() => {
+                                  if (!expandedScenes.has(scene.id)) toggleScene(scene.id);
+                                  document.getElementById(`storyboard-scene-${scene.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                                }}
+                                className={`shrink-0 border-b-2 px-2.5 py-2 text-[9px] font-bold uppercase tracking-wide transition-colors ${expandedScenes.has(scene.id) ? 'border-orange-400 text-orange-200' : 'border-white/10 text-white/45 hover:border-white/30 hover:text-white/80'}`}
+                                title={scene.slugline}
+                              >
+                                SC {String(scene.sceneNumber).padStart(2, '0')} <span className="ml-1 text-white/35">· {scene.shots?.length || 0}</span>
+                              </button>
+                            ))}
+                          </nav>
+                        )}
+                      </section>
+
+                      <div className="rounded-lg border border-white/10 bg-[#111318] p-3 sm:p-4">
+                        <StoryboardStats
+                          totalScenes={storyboard.totalScenes}
+                          totalShots={storyboard.totalShots}
+                          estimatedDuration={storyboard.estimatedDuration}
+                          characters={storyboard.characterSheet?.length || 0}
+                        />
                       </div>
 
-                      {/* Scenes Grid - Landscape */}
-                      <div className="space-y-4">
-                        {storyboard.storyboard?.map((scene: StoryboardScene) => (
-                          <Card key={scene.id} className="overflow-hidden">
-                            <div 
-                              className="flex items-center justify-between p-4 bg-muted/30 cursor-pointer"
-                              onClick={() => toggleScene(scene.id)}
-                            >
-                              <div className="flex items-center gap-3">
-                                <Badge variant="outline" className="font-mono">SC {scene.sceneNumber}</Badge>
-                                <span className="font-bold">{scene.slugline}</span>
-                              </div>
-                              <div className="flex items-center gap-2">
-                                <Badge variant="secondary">{scene.shots?.length || 0} shots</Badge>
-                                <Badge variant="outline">{scene.mood}</Badge>
-                              </div>
+                      <div className="space-y-3">
+                        {!isSample && (
+                          <div className="flex items-center gap-3">
+                            <div className="min-w-0 flex-1">
+                              <RenderStatusBar
+                                progress={imageProgress}
+                                missing={missingFrames}
+                                onRenderMissing={() => generateImagesForStoryboard(storyboard)}
+                              />
                             </div>
+                          </div>
+                        )}
 
-                            {expandedScenes.has(scene.id) && (
-                              <div className="p-4 space-y-4">
-                                {/* Shot Grid - Landscape */}
-                                <div className="grid grid-cols-2 gap-4">
-                                  {scene.shots?.map((shot: StoryboardShot) => (
-                                    <div 
-                                      key={shot.id}
-                                      className="border rounded-xl overflow-hidden bg-card hover:border-primary/50 transition-colors"
-                                    >
-                                      {/* Image Placeholder */}
-                                      <div className="aspect-[2.39/1] bg-gradient-to-br from-muted to-muted/50 relative">
-                                        {shot.imageUrl ? (
-                                          <img 
-                                            src={shot.imageUrl} 
-                                            alt={shot.description}
-                                            className="w-full h-full object-cover"
-                                          />
-                                        ) : (
-                                          <div className="w-full h-full flex items-center justify-center">
-                                            <Image className="w-12 h-12 text-muted-foreground/50" />
-                                          </div>
-                                        )}
-                                        <Badge className="absolute top-2 left-2" variant="secondary">
-                                          {shot.shotNumber}
-                                        </Badge>
-                                      </div>
-
-                                      {/* Shot Info */}
-                                      <div className="p-3 space-y-2">
-                                        <div className="flex items-center justify-between">
-                                          <div className="flex items-center gap-2">
-                                            <Badge className={getShotTypeColor(shot.shotType)}>
-                                              {shot.shotType}
-                                            </Badge>
-                                            <Badge variant="outline">{shot.cameraMovement}</Badge>
-                                          </div>
-                                          <div className="flex items-center gap-1">
-                                            <Button 
-                                              variant="ghost" 
-                                              size="icon" 
-                                              className="h-7 w-7"
-                                              onClick={() => copyPrompt(shot.imagePrompt, shot.id)}
-                                            >
-                                              {copiedPrompt === shot.id ? (
-                                                <Check className="w-3 h-3 text-green-500" />
-                                              ) : (
-                                                <Copy className="w-3 h-3" />
-                                              )}
-                                            </Button>
-                                            <Button 
-                                              variant="ghost" 
-                                              size="icon"
-                                              className="h-7 w-7"
-                                              onClick={() => handleRegenerateShot(shot.id)}
-                                              disabled={regeneratingShots.has(shot.id)}
-                                            >
-                                              {regeneratingShots.has(shot.id) ? (
-                                                <Loader2 className="w-3 h-3 animate-spin" />
-                                              ) : (
-                                                <RefreshCw className="w-3 h-3" />
-                                              )}
-                                            </Button>
-                                          </div>
-                                        </div>
-                                        <p className="text-sm text-muted-foreground line-clamp-2">
-                                          {shot.description}
-                                        </p>
-                                        <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                                          <Clock className="w-3 h-3" />
-                                          {shot.duration}s
-                                          <span className="mx-1">•</span>
-                                          <span>{shot.lens}</span>
-                                        </div>
-                                      </div>
-                                    </div>
-                                  ))}
-                                </div>
-
-                                {/* Continuity Notes */}
-                                {scene.continuityNotes && (
-                                  <div className="p-3 bg-blue-500/10 rounded-lg border border-blue-500/20">
-                                    <div className="text-xs font-bold uppercase tracking-widest text-blue-500 mb-1">
-                                      Continuity Notes
-                                    </div>
-                                    <p className="text-sm">{scene.continuityNotes}</p>
-                                  </div>
-                                )}
-                              </div>
-                            )}
-                          </Card>
+                        {storyboard.storyboard?.map((scene: StoryboardScene) => (
+                          <div key={scene.id} id={`storyboard-scene-${scene.id}`} className="scroll-mt-4">
+                            <SceneCard
+                              scene={scene}
+                              expanded={expandedScenes.has(scene.id)}
+                              onToggle={() => toggleScene(scene.id)}
+                              copiedPrompt={copiedPrompt}
+                              regeneratingShots={regeneratingShots}
+                              onCopyPrompt={copyPrompt}
+                              onRegenerateShot={handleRegenerateShot}
+                              onUpdateDescription={handleUpdateShotDescription}
+                            />
+                          </div>
                         ))}
                       </div>
                     </div>
                   </TabsContent>
 
+                  {/* 3x3 Grid Sheet Tab */}
+                  <TabsContent value="grid" className="p-4 md:p-6 m-0">
+                    <StoryboardGridSheet
+                      scriptId={isSample ? null : scriptId || null}
+                      scriptTitle={storyboard?.scriptTitle || 'Untitled'}
+                      genre={storyboard?.characterSheet?.length ? 'Film' : undefined}
+                    />
+                  </TabsContent>
+
+                  {/* Storyboard Script Tab */}
+                  <TabsContent value="script" className="p-4 md:p-6 m-0">
+                    <ScriptPanel
+                      scenes={storyboard.storyboard || []}
+                      onCopy={() => exportStoryboard('script')}
+                    />
+                  </TabsContent>
+
                   {/* Characters Tab */}
-                  <TabsContent value="characters" className="p-6 m-0">
-                    <div className="grid grid-cols-2 gap-4">
-                      {storyboard.characterSheet?.map((char: CharacterConsistencySheet) => (
-                        <Card key={char.id}>
-                          <CardHeader className="pb-2">
-                            <div className="flex items-center justify-between">
-                              <CardTitle className="text-lg">{char.name}</CardTitle>
-                              <Badge variant="outline">{char.id}</Badge>
-                            </div>
-                            <p className="text-sm text-muted-foreground">
-                              {char.gender}, {char.age} • {char.bodyType}
-                            </p>
-                          </CardHeader>
-                          <CardContent className="space-y-3">
-                            <div className="grid grid-cols-2 gap-2 text-sm">
-                              <div>
-                                <span className="text-muted-foreground">Skin:</span>
-                                <p>{char.skinTone}</p>
-                              </div>
-                              <div>
-                                <span className="text-muted-foreground">Hair:</span>
-                                <p>{char.hairstyle}</p>
-                              </div>
-                              <div>
-                                <span className="text-muted-foreground">Clothing:</span>
-                                <p>{char.clothing}</p>
-                              </div>
-                              <div>
-                                <span className="text-muted-foreground">Face:</span>
-                                <p className="line-clamp-2">{char.faceDescription}</p>
-                              </div>
-                            </div>
-                            <div className="p-2 bg-muted/50 rounded text-xs font-mono">
-                              {char.consistencyPrompt}
-                            </div>
-                          </CardContent>
-                        </Card>
-                      ))}
-                    </div>
+                  <TabsContent value="characters" className="p-4 md:p-6 m-0">
+                    <CharactersPanel characters={storyboard.characterSheet || []} />
                   </TabsContent>
 
                   {/* Environments Tab */}
-                  <TabsContent value="environments" className="p-6 m-0">
-                    <div className="grid grid-cols-2 gap-4">
-                      {storyboard.environmentSetup?.map((env: EnvironmentLock) => (
-                        <Card key={env.id}>
-                          <CardHeader className="pb-2">
-                            <div className="flex items-center justify-between">
-                              <CardTitle className="text-lg">{env.locationStyle}</CardTitle>
-                              <Badge variant="outline">{env.timeOfDay}</Badge>
-                            </div>
-                            <p className="text-sm text-muted-foreground">{env.weather}</p>
-                          </CardHeader>
-                          <CardContent>
-                            <div className="grid grid-cols-2 gap-2 text-sm">
-                              <div>
-                                <span className="text-muted-foreground">Lighting:</span>
-                                <p>{env.lighting}</p>
-                              </div>
-                              <div>
-                                <span className="text-muted-foreground">Architecture:</span>
-                                <p>{env.architecture}</p>
-                              </div>
-                            </div>
-                            <div className="flex gap-1 mt-2">
-                              {env.colorPalette?.map((color, i) => (
-                                <div
-                                  key={i}
-                                  className="w-6 h-6 rounded border"
-                                  style={{ backgroundColor: color }}
-                                  title={color}
-                                />
-                              ))}
-                            </div>
-                          </CardContent>
-                        </Card>
-                      ))}
-                    </div>
+                  <TabsContent value="environments" className="p-4 md:p-6 m-0">
+                    <EnvironmentsPanel environments={storyboard.environmentSetup || []} />
                   </TabsContent>
 
                   {/* Execution Tab */}
-                  <TabsContent value="execution" className="p-6 m-0 space-y-4">
-                    {/* Remotion Config */}
-                    {storyboard.executionPlan?.remotionConfig && (
-                      <Card>
-                        <CardHeader>
-                          <CardTitle className="flex items-center gap-2">
-                            <Play className="w-5 h-5 text-orange-500" />
-                            Remotion Configuration
-                          </CardTitle>
-                        </CardHeader>
-                        <CardContent>
-                          <div className="grid grid-cols-4 gap-4 text-sm">
-                            <div>
-                              <span className="text-muted-foreground">FPS:</span>
-                              <span className="ml-2 font-mono">{storyboard.executionPlan.remotionConfig.fps}</span>
-                            </div>
-                            <div>
-                              <span className="text-muted-foreground">Frames:</span>
-                              <span className="ml-2 font-mono">{storyboard.executionPlan.remotionConfig.durationInFrames}</span>
-                            </div>
-                            <div>
-                              <span className="text-muted-foreground">Width:</span>
-                              <span className="ml-2 font-mono">{storyboard.executionPlan.remotionConfig.width}px</span>
-                            </div>
-                            <div>
-                              <span className="text-muted-foreground">Height:</span>
-                              <span className="ml-2 font-mono">{storyboard.executionPlan.remotionConfig.height}px</span>
-                            </div>
-                          </div>
-                        </CardContent>
-                      </Card>
-                    )}
-
-                    {/* Image Commands */}
-                    {storyboard.executionPlan?.imageGenerationCommands && (
-                      <Card>
-                        <CardHeader>
-                          <CardTitle className="flex items-center gap-2">
-                            <Camera className="w-5 h-5 text-blue-500" />
-                            Image Generation Commands ({storyboard.executionPlan.imageGenerationCommands.length})
-                          </CardTitle>
-                        </CardHeader>
-                        <CardContent>
-                          <ScrollArea className="h-64">
-                            <div className="space-y-2">
-                              {storyboard.executionPlan.imageGenerationCommands.map((cmd, i) => (
-                                <div key={i} className="p-2 bg-muted/50 rounded text-xs font-mono">
-                                  <div className="text-orange-500 font-bold">{cmd.shotId}</div>
-                                  <div className="text-muted-foreground truncate">{cmd.prompt}</div>
-                                </div>
-                              ))}
-                            </div>
-                          </ScrollArea>
-                        </CardContent>
-                      </Card>
-                    )}
-
-                    {/* Tool Suggestions */}
-                    {storyboard.executionPlan?.toolSuggestions && (
-                      <Card>
-                        <CardHeader>
-                          <CardTitle className="flex items-center gap-2">
-                            <Wand2 className="w-5 h-5 text-green-500" />
-                            Tool Suggestions
-                          </CardTitle>
-                        </CardHeader>
-                        <CardContent>
-                          <div className="grid grid-cols-2 gap-4">
-                            {storyboard.executionPlan.toolSuggestions.map((tool, i) => (
-                              <div key={i} className="p-3 bg-muted/50 rounded-lg">
-                                <div className="flex items-center justify-between mb-1">
-                                  <span className="font-bold">{tool.tool}</span>
-                                  <Badge variant="outline">{tool.purpose}</Badge>
-                                </div>
-                                {tool.githubRepo && (
-                                  <a href={tool.githubRepo} target="_blank" rel="noopener noreferrer" className="text-xs text-blue-500 hover:underline">
-                                    {tool.githubRepo}
-                                  </a>
-                                )}
-                              </div>
-                            ))}
-                          </div>
-                        </CardContent>
-                      </Card>
-                    )}
+                  <TabsContent value="execution" className="p-4 md:p-6 m-0">
+                    <ExecutionPanel plan={storyboard.executionPlan} />
                   </TabsContent>
                 </ScrollArea>
               </Tabs>

@@ -388,7 +388,7 @@ function tryRuleBasedParse(rawText: string): ScriptBlock[] {
     }
 
     // Multi-line action: collect consecutive non-empty lines that aren't other types
-    let actionLines = [line];
+    const actionLines = [line];
     i++;
     while (i < lines.length) {
       const nextLine = lines[i].trim();

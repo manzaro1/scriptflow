@@ -1,0 +1,1 @@
+import { db } from './src/db'; const plans = db.query('SELECT id, name, price_monthly_usd, price_yearly_usd, price_monthly_mwk FROM subscription_plans').all(); console.log(JSON.stringify(plans, null, 2));

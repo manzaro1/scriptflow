@@ -23,8 +23,15 @@ import {
   Settings,
   Info,
   AlertCircle,
+  Printer,
+  Edit3,
+  Plus,
+  Trash2,
+  X,
 } from 'lucide-react';
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { generateStoryboardPDF } from "@/utils/storyboard-pdf";
 import {
   Dialog,
   DialogContent,
@@ -102,6 +109,11 @@ const StoryboardEngine = ({
   const [activeTab, setActiveTab] = useState('overview');
   const [expandedScenes, setExpandedScenes] = useState<Set<string>>(new Set());
   const [copiedPrompt, setCopiedPrompt] = useState<string | null>(null);
+  const [editingShot, setEditingShot] = useState<{ shotId: string; text: string } | null>(null);
+  const [addingScene, setAddingScene] = useState(false);
+  const [newSceneSlugline, setNewSceneSlugline] = useState("");
+  const [addingShot, setAddingShot] = useState<string | null>(null);
+  const [newShotDescription, setNewShotDescription] = useState("");
 
   // Config
   const [aspectRatio, setAspectRatio] = useState<'2.39:1' | '1.85:1' | '16:9' | '4:3' | '9:16'>('2.39:1');
@@ -111,8 +123,7 @@ const StoryboardEngine = ({
   // Get auth token
   const getToken = useCallback(() => {
     try {
-      const stored = localStorage.getItem('scriptflow_token');
-      return stored || '';
+      return localStorage.getItem('auth_token') || localStorage.getItem('scriptflow_token') || '';
     } catch {
       return '';
     }
@@ -189,6 +200,195 @@ const StoryboardEngine = ({
     }
   };
 
+  const saveShotDescription = async (shotId: string, description: string) => {
+    setEditingShot(null);
+    setStoryboardData((prev) => {
+      if (!prev) return prev;
+      const next = JSON.parse(JSON.stringify(prev));
+      for (const scene of next.storyboard || []) {
+        for (const shot of scene.shots || []) {
+          if (shot.id === shotId) {
+            shot.description = description;
+          }
+        }
+      }
+      return next;
+    });
+    showSuccess('Shot description updated');
+
+    // Persist to API
+    if (storyboardData?.storyboardId && scriptId) {
+      try {
+        await fetch(`/api/storyboard/${storyboardData.storyboardId}/scene/shot/${shotId}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${getToken()}`,
+          },
+          body: JSON.stringify({ description }),
+        });
+      } catch (err) {
+        console.error('[StoryboardEngine] Failed to persist shot description:', err);
+      }
+    }
+  };
+
+  const addScene = async () => {
+    const slugline = newSceneSlugline.trim() || 'INT. NEW SCENE - DAY';
+    setStoryboardData((prev) => {
+      if (!prev) return prev;
+      const next = JSON.parse(JSON.stringify(prev));
+      const sceneNumber = (next.storyboard?.length || 0) + 1;
+      const newScene: StoryboardScene = {
+        id: `scene_${Date.now()}`,
+        sceneNumber,
+        slugline,
+        location: '',
+        timeOfDay: 'DAY',
+        mood: 'Neutral',
+        shots: [],
+        directorNotes: '',
+        continuityNotes: '',
+      };
+      next.storyboard = [...(next.storyboard || []), newScene];
+      return next;
+    });
+    setAddingScene(false);
+    setNewSceneSlugline("");
+    showSuccess('Scene added');
+
+    // Persist to API
+    if (storyboardData?.storyboardId && scriptId) {
+      try {
+        await fetch(`/api/storyboard/${storyboardData.storyboardId}/scene`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${getToken()}`,
+          },
+          body: JSON.stringify({ slugline, sceneNumber: (storyboardData.storyboard?.length || 0) + 1 }),
+        });
+      } catch (err) {
+        console.error('[StoryboardEngine] Failed to persist new scene:', err);
+      }
+    }
+  };
+
+  const deleteScene = async (sceneId: string) => {
+    setStoryboardData((prev) => {
+      if (!prev) return prev;
+      const next = JSON.parse(JSON.stringify(prev));
+      next.storyboard = (next.storyboard || []).filter((s) => s.id !== sceneId);
+      // Renumber scenes
+      next.storyboard.forEach((s, i) => { s.sceneNumber = i + 1; });
+      return next;
+    });
+    showSuccess('Scene deleted');
+
+    // Persist to API
+    if (storyboardData?.storyboardId && scriptId) {
+      try {
+        await fetch(`/api/storyboard/${storyboardData.storyboardId}/scene/${sceneId}`, {
+          method: 'DELETE',
+          headers: {
+            'Authorization': `Bearer ${getToken()}`,
+          },
+        });
+      } catch (err) {
+        console.error('[StoryboardEngine] Failed to persist delete scene:', err);
+      }
+    }
+  };
+
+  const addShot = async (sceneId: string) => {
+    const description = newShotDescription.trim() || 'New shot';
+    setStoryboardData((prev) => {
+      if (!prev) return prev;
+      const next = JSON.parse(JSON.stringify(prev));
+      for (const scene of next.storyboard || []) {
+        if (scene.id === sceneId) {
+          const shotNumber = (scene.shots?.length || 0) + 1;
+          const newShot: StoryboardShot = {
+            id: `shot_${Date.now()}`,
+            sceneNumber: scene.sceneNumber,
+            shotNumber: String(shotNumber),
+            shotType: 'wide',
+            cameraMovement: 'static',
+            description,
+            detailedAction: '',
+            imagePrompt: '',
+            characters: [],
+            environment: '',
+            duration: 5,
+            lens: '35mm',
+            aspectRatio: '2.39:1',
+            motionType: 'static',
+            motionIntensity: 'subtle',
+            transition: 'cut',
+            mood: 'Neutral',
+            emotion: 'Neutral',
+            colorGrade: '',
+            lighting: '',
+            soundEffects: [],
+            dialogue: '',
+            status: 'pending',
+          };
+          scene.shots = [...(scene.shots || []), newShot];
+        }
+      }
+      return next;
+    });
+    setAddingShot(null);
+    setNewShotDescription("");
+    showSuccess('Shot added');
+
+    // Persist to API
+    if (storyboardData?.storyboardId && scriptId) {
+      try {
+        await fetch(`/api/storyboard/${storyboardData.storyboardId}/scene/${sceneId}/shot`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${getToken()}`,
+          },
+          body: JSON.stringify({ description }),
+        });
+      } catch (err) {
+        console.error('[StoryboardEngine] Failed to persist new shot:', err);
+      }
+    }
+  };
+
+  const deleteShot = async (sceneId: string, shotId: string) => {
+    setStoryboardData((prev) => {
+      if (!prev) return prev;
+      const next = JSON.parse(JSON.stringify(prev));
+      for (const scene of next.storyboard || []) {
+        if (scene.id === sceneId) {
+          scene.shots = (scene.shots || []).filter((s) => s.id !== shotId);
+          // Renumber shots
+          scene.shots.forEach((s, i) => { s.shotNumber = String(i + 1); });
+        }
+      }
+      return next;
+    });
+    showSuccess('Shot deleted');
+
+    // Persist to API
+    if (storyboardData?.storyboardId && scriptId) {
+      try {
+        await fetch(`/api/storyboard/${storyboardData.storyboardId}/scene/${sceneId}/shot/${shotId}`, {
+          method: 'DELETE',
+          headers: {
+            'Authorization': `Bearer ${getToken()}`,
+          },
+        });
+      } catch (err) {
+        console.error('[StoryboardEngine] Failed to persist delete shot:', err);
+      }
+    }
+  };
+
   const exportStoryboard = async (format: 'json' | 'pdf') => {
     if (!storyboardData) return;
 
@@ -202,8 +402,15 @@ const StoryboardEngine = ({
       downloadAnchorNode.remove();
       showSuccess('JSON exported');
     } else {
-      // For PDF, we'd need to use a library like jspdf
-      showError('PDF export coming soon');
+      const toastId2 = showLoading('Building PDF with storyboard frames...');
+      try {
+        await generateStoryboardPDF(storyboardData);
+        showSuccess('PDF downloaded');
+      } catch (err: any) {
+        showError(err.message || 'PDF export failed');
+      } finally {
+        dismissToast(toastId2);
+      }
     }
   };
 
@@ -398,6 +605,10 @@ const StoryboardEngine = ({
                   <Download size={14} className="mr-1" />
                   Export JSON
                 </Button>
+                <Button variant="outline" size="sm" onClick={() => exportStoryboard('pdf')}>
+                  <Printer size={14} className="mr-1" />
+                  Export PDF
+                </Button>
                 <Button size="sm" onClick={handleGenerate} disabled={isGenerating}>
                   <RefreshCw size={14} className={cn("mr-1", isGenerating && "animate-spin")} />
                   Regenerate
@@ -578,6 +789,33 @@ const StoryboardEngine = ({
 
               {/* Storyboard Tab */}
               <TabsContent value="storyboard" className="p-4">
+                <div className="flex items-center justify-between mb-2">
+                  <h3 className="font-bold text-lg">Scenes &amp; Shots</h3>
+                  <div className="flex items-center gap-2">
+                    {addingScene ? (
+                      <div className="flex gap-1">
+                        <Input
+                          value={newSceneSlugline}
+                          onChange={(e) => setNewSceneSlugline(e.target.value)}
+                          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addScene(); } }}
+                          className="text-sm h-8 w-48 border-input bg-input"
+                          placeholder="Scene heading..."
+                          autoFocus
+                        />
+                        <Button size="icon" variant="outline" className="h-7 w-7" onClick={addScene}>
+                          <Check className="w-3 h-3" />
+                        </Button>
+                      </div>
+                    ) : (
+                      <Button size="sm" variant="outline" onClick={() => setAddingScene(true)}>
+                        <Plus className="w-3 h-3" /> Add Scene
+                      </Button>
+                    )}
+                    <Button size="sm" onClick={() => exportStoryboard('pdf')}>
+                      <Printer className="w-3 h-3" /> PDF
+                    </Button>
+                  </div>
+                </div>
                 <div className="space-y-4">
                   {storyboardData.storyboard?.map((scene: StoryboardScene) => (
                     <div key={scene.id} className="border rounded-xl overflow-hidden">
@@ -599,7 +837,18 @@ const StoryboardEngine = ({
                             </div>
                           </div>
                         </div>
-                        <Badge variant="outline">Scene {scene.sceneNumber}</Badge>
+                        <div className="flex items-center gap-1">
+                          <Badge variant="outline">Scene {scene.sceneNumber}</Badge>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-7 w-7 text-destructive hover:bg-destructive/10"
+                            onClick={() => deleteScene(scene.id)}
+                            title="Delete scene"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </Button>
+                        </div>
                       </button>
 
                       {/* Scene Content */}
@@ -642,7 +891,51 @@ const StoryboardEngine = ({
                                       </span>
                                     </div>
 
-                                    <p className="text-sm mb-2">{shot.description}</p>
+                                    {editingShot?.shotId === shot.id ? (
+                                      <div className="flex gap-1 mt-1">
+                                        <Input
+                                          value={editingShot.text}
+                                          onChange={(e) => setEditingShot({ shotId: shot.id, text: e.target.value })}
+                                          onBlur={() => {
+                                            if (editingShot?.shotId === shot.id) {
+                                              saveShotDescription(shot.id, editingShot.text);
+                                            }
+                                          }}
+                                          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); if (editingShot?.shotId === shot.id) saveShotDescription(shot.id, editingShot.text); } }}
+                                          className="text-sm h-9 flex-1 border-input bg-input"
+                                          autoFocus
+                                        />
+                                        <Button size="icon" variant="outline" className="h-7 w-7" onClick={() => {
+                                          if (editingShot?.shotId === shot.id) saveShotDescription(shot.id, editingShot.text);
+                                        }}>
+                                          <Check className="w-3 h-3" />
+                                        </Button>
+                                      </div>
+                                    ) : (
+                                      <div className="flex items-center justify-between mb-2">
+                                        <p className="text-sm mb-0">{shot.description}</p>
+                                        <div className="flex items-center gap-1">
+                                          <Button
+                                            variant="ghost"
+                                            size="icon"
+                                            className="h-7 w-7 opacity-0 group-hover:opacity-100 transition-opacity"
+                                            onClick={() => setEditingShot({ shotId: shot.id, text: shot.description })}
+                                            title="Edit description"
+                                          >
+                                            <Edit3 className="w-3 h-3" />
+                                          </Button>
+                                          <Button
+                                            variant="ghost"
+                                            size="icon"
+                                            className="h-7 w-7 text-destructive hover:bg-destructive/10 opacity-0 group-hover:opacity-100 transition-opacity"
+                                            onClick={(e) => { e.stopPropagation(); deleteShot(scene.id, shot.id); }}
+                                            title="Delete shot"
+                                          >
+                                            <Trash2 className="w-3 h-3" />
+                                          </Button>
+                                        </div>
+                                      </div>
+                                    )}
 
                                     {shot.detailedAction && (
                                       <p className="text-xs text-muted-foreground mb-3">
@@ -710,6 +1003,38 @@ const StoryboardEngine = ({
                                 </div>
                               </div>
                             ))}
+                            {addingShot === scene.id ? (
+                              <div className="flex gap-1 mt-2">
+                                <Input
+                                  value={newShotDescription}
+                                  onChange={(e) => setNewShotDescription(e.target.value)}
+                                  onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addShot(scene.id); } }}
+                                  className="text-sm h-8 flex-1 border-input bg-input"
+                                  placeholder="Shot description..."
+                                  autoFocus
+                                />
+                                <Button size="icon" variant="outline" className="h-7 w-7" onClick={() => addShot(scene.id)}>
+                                  <Check className="w-3 h-3" />
+                                </Button>
+                                <Button
+                                  variant="outline"
+                                  size="icon"
+                                  className="h-7 w-7"
+                                  onClick={() => setAddingShot(null)}
+                                >
+                                  <X className="w-3 h-3" />
+                                </Button>
+                              </div>
+                            ) : (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="w-full"
+                                onClick={() => setAddingShot(scene.id)}
+                              >
+                                <Plus className="w-3 h-3 mr-1" /> Add Shot
+                              </Button>
+                            )}
                           </div>
 
                           {scene.continuityNotes && (

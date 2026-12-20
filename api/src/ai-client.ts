@@ -1,6 +1,6 @@
 /**
  * Server-side AI Client
- * Uses environment variables for AI configuration.
+ * Uses Zo Computer's built-in AI endpoint.
  */
 
 export interface AIResponse {
@@ -9,15 +9,25 @@ export interface AIResponse {
 }
 
 /**
- * Extract final answer from K2-Think model output
- * Removes chain-of-thought reasoning and returns only the final response
+ * Extract final answer from reasoning-capable model output.
+ * Removes chain-of-thought/reasoning markers and returns the user-facing response.
  */
-function extractK2ThinkFinalResponse(content: string): string {
+function extractFinalResponse(content: string): string {
   if (!content) return '';
 
   const trimmed = content.trim();
 
-  // K2-Think uses ``` on its own line to separate reasoning from final answer
+  // Some reasoning models emit a </think> marker before the final answer.
+  const thinkPatterns = ['</think>', '&lt;/think&gt;'];
+  for (const pattern of thinkPatterns) {
+    if (trimmed.includes(pattern)) {
+      const parts = trimmed.split(pattern);
+      const finalAnswer = parts[parts.length - 1]?.trim();
+      if (finalAnswer) return finalAnswer;
+    }
+  }
+
+  // Some outputs use a standalone ``` line to separate reasoning from the final answer.
   if (trimmed.includes('```')) {
     const lines = trimmed.split('\n');
     let foundMarker = false;
@@ -40,7 +50,7 @@ function extractK2ThinkFinalResponse(content: string): string {
   }
 
   // Alternative markers
-  if (content.includes('### Response') || content.includes('### Answer')) {
+  if (content.includes('### Response') || content.includes('### Answer') || content.includes('### Final')) {
     const markers = ['### Response', '### Answer', '### Final'];
     for (const marker of markers) {
       if (content.includes(marker)) {
@@ -50,45 +60,98 @@ function extractK2ThinkFinalResponse(content: string): string {
     }
   }
 
-  return content.trim();
+  return trimmed;
+}
+
+/**
+ * Local AI (Ollama GGUF) — primary when configured, zero API keys needed.
+ * Set LOCAL_MODEL (e.g. dolphin3, qwen3:4b) in .env to enable.
+ *
+ * Uses the native /api/chat endpoint so we can pass:
+ *   - keep_alive: prevents model eviction between requests (avoids ~9 s cold load)
+ *   - options.num_ctx: respects this server's hardware instead of the default 2048/32k context wall
+ *   - num_predict (via keep_alive semantics): output stays short for quick replies
+ */
+const OLLAMA_BASE_URL = process.env.OLLAMA_BASE_URL || 'http://localhost:11434';
+const OLLAMA_MODEL = (process.env.LOCAL_MODEL || '').trim();
+// Context window — kept reasonable so KV cache fits in RAM (default for many 4B models ≈ 4 GB).
+// 16 KB is plenty for screenplay prompts (a few KB at most).
+const OLLAMA_NUM_CTX = parseInt(process.env.OLLAMA_NUM_CTX || '16384', 10);
+
+async function promptOllama(
+  systemPrompt: string,
+  userPrompt: string,
+  temperature: number
+): Promise<{ text: string; error: string | null }> {
+  if (!OLLAMA_MODEL) return { text: '', error: 'NO_LOCAL_MODEL' };
+
+  try {
+    const payload = JSON.stringify({
+      model: OLLAMA_MODEL,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+      stream: false,
+      keep_alive: 3600, // hold model in memory for an hour between calls (~9 s saving per first call)
+      options: { num_ctx: OLLAMA_NUM_CTX },
+    });
+    const res = await fetch(`${OLLAMA_BASE_URL}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload,
+      signal: AbortSignal.timeout(90_000), // hard cap (generous for slow CPU inference)
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => 'Unknown error');
+      console.error(`[aiPrompt] Ollama error (${res.status}):`, errText);
+      return { text: '', error: `Ollama error: ${res.status} — ${errText.slice(0, 500)}` };
+    }
+
+    const data = await res.json();
+    const text = data?.message?.content?.trim() || '';
+    if (!text) return { text: '', error: 'Ollama returned empty response' };
+    return { text, error: null };
+  } catch (err: any) {
+    console.error('[aiPrompt] Ollama unreachable:', err.message || err);
+    return { text: '', error: err.message || 'Ollama request failed' };
+  }
 }
 
 /**
  * Send a prompt to the AI and get a response.
+ * Local Ollama GGUF first (if LOCAL_MODEL set), then Zo Computer's built-in AI endpoint.
  */
 export async function aiPrompt(
   systemPrompt: string,
   userPrompt: string,
   temperature = 0.7
 ): Promise<AIResponse> {
-  const apiKey = process.env.AI_API_KEY || '';
-  const baseUrl = process.env.AI_BASE_URL || '';
-  const model = process.env.AI_MODEL || '';
+  const local = await promptOllama(systemPrompt, userPrompt, temperature);
+  if (!local.error) return local;
+  console.warn('[aiPrompt] Falling back to Zo AI:', local.error);
 
-  // Fallback to NVIDIA if K2-Think not configured
-  const nvidiaApiKey = process.env.NVIDIA_API_KEY || '';
+  // ZO_CLIENT_IDENTITY_TOKEN is automatically available in Zo environment
+  const zoApiKey = process.env.ZO_CLIENT_IDENTITY_TOKEN || process.env.ZO_API_KEY || '';
+  const zoApiUrl = process.env.ZO_API_URL || 'https://api.zo.computer/zo/ask';
+  const modelName = process.env.ZO_AI_MODEL || 'byok:6b7b161a-22cc-5856-a76c-7300610524c1';
 
-  const effectiveApiKey = apiKey || nvidiaApiKey;
-  const effectiveBaseUrl = baseUrl || 'https://integrate.api.nvidia.com/v1';
-  const effectiveModel = model || 'moonshotai/kimi-k2.5';
-
-  if (!effectiveApiKey) {
-    return { text: '', error: 'NO_API_KEY' };
+  if (!zoApiKey) {
+    return { text: '', error: 'NO_ZO_API_KEY' };
   }
 
   try {
-    const res = await fetch(`${effectiveBaseUrl}/chat/completions`, {
+    const res = await fetch(zoApiUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${effectiveApiKey}`,
+        'Authorization': `Bearer ${zoApiKey}`,
+        'Accept': 'application/json',
       },
       body: JSON.stringify({
-        model: effectiveModel,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
+        input: `${systemPrompt}\n\n${userPrompt}`,
+        model_name: modelName,
         max_tokens: 4096,
         temperature,
       }),
@@ -96,20 +159,15 @@ export async function aiPrompt(
 
     if (!res.ok) {
       const errText = await res.text().catch(() => 'Unknown error');
-      console.error(`[aiPrompt] API error (${res.status}):`, errText);
-      return { text: '', error: `API error: ${res.status}` };
+      console.error(`[aiPrompt] Zo AI error (${res.status}):`, errText);
+      return { text: '', error: `Zo AI error: ${res.status}` };
     }
 
     const data = await res.json();
-    let content = data.choices?.[0]?.message?.content || '';
+    const content = data.output || '';
 
-    // Handle NVIDIA reasoning models
-    if (!content && data.choices?.[0]?.message?.reasoning) {
-      content = data.choices[0].message.reasoning;
-    }
-
-    // Extract final response from K2-Think format
-    const text = extractK2ThinkFinalResponse(content);
+    // Extract final user-facing response from reasoning-capable output
+    const text = extractFinalResponse(content);
     return { text, error: null };
   } catch (err: any) {
     console.error('[aiPrompt] Error:', err);

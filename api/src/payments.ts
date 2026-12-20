@@ -7,16 +7,21 @@ const PAYCHANGU_SECRET_KEY = process.env.PAYCHANGU_SECRET_KEY || '';
 const PAYCHANGU_PUBLIC_KEY = process.env.PAYCHANGU_PUBLIC_KEY || '';
 const PAYCHANGU_WEBHOOK_SECRET = process.env.PAYCHANGU_WEBHOOK_SECRET || '';
 const PAYCHANGU_BASE_URL = 'https://api.paychangu.com';
+// Public site URL used for PayChangu return/checkout URLs (user-facing)
+const PUBLIC_URL = process.env.SCRIPTFLOW_PUBLIC_URL || 'https://www.skriptflo.com';
 
 // ============================================
-// SCRIPTFLOW FULL PRICING PLAN
+// SCRIPTFLOW 4-TIER PRICING PLAN
 // ============================================
+
+// Exchange rate: 1 USD = 1750 MWK (configurable via env)
+const USD_TO_MWK = parseInt(process.env.USD_TO_MWK || '1750', 10);
 
 export const PRICING_PLANS = {
   free: {
     id: 'free',
-    name: 'Free Tier',
-    description: 'Perfect for starting your screenwriting journey',
+    name: 'Free',
+    description: 'Start your screenwriting journey',
     priceMonthlyMWK: 0,
     priceYearlyMWK: 0,
     priceMonthlyUSD: 0,
@@ -46,6 +51,7 @@ export const PRICING_PLANS = {
       
       // Collaboration
       collaboration: false,
+      maxCollaborators: 0,
       rolePermissions: false,
       commentSystem: false,
       versionHistory: false,
@@ -54,43 +60,108 @@ export const PRICING_PLANS = {
       prioritySupport: false,
       earlyAccess: false,
       customAIModel: false,
+      apiAccess: false,
     },
     featureList: [
       '1 script at a time',
       'Industry-standard formatting',
       'Export to PDF',
       'Auto-save',
-      'Scene generation (3 per month)',
-      'Basic AI suggestions',
+      'Scene generation (3/month)',
       'Telegram bot: /link, /scripts, /characters',
       'Character chat: 30 messages/day',
     ],
     limitations: [
+      'No AI autocomplete',
+      'No dialogue feedback',
       'No collaboration',
-      'No conversation history',
+      'No version history',
       'No backups',
-      'Standard AI speed',
     ]
   },
-  premium: {
-    id: 'premium',
-    name: 'Premium',
-    description: 'Everything needed for serious creators',
-    priceMonthlyMWK: 25000, // ~$15
-    priceYearlyMWK: 250000, // ~$149 (save MWK 50,000)
-    priceMonthlyUSD: 15,
-    priceYearlyUSD: 149, // 17% discount
+  starter: {
+    id: 'starter',
+    name: 'Starter',
+    description: 'Perfect for individual creators',
+    priceMonthlyMWK: Math.round(9.99 * USD_TO_MWK),
+    priceYearlyMWK: Math.round(99 * USD_TO_MWK),
+    priceMonthlyUSD: 9.99,
+    priceYearlyUSD: 99,
     currency: 'MWK',
     features: {
       // Script Writing
-      maxScripts: -1, // unlimited
+      maxScripts: 5,
       industryFormatting: true,
-      exportFormats: ['PDF', 'TXT', 'DOCX'],
+      exportFormats: ['PDF', 'TXT'],
+      autoSave: true,
+      weeklyBackup: false,
+      
+      // AI Features
+      sceneGenerationsPerMonth: 50,
+      aiAutocomplete: true,
+      dialogueFeedback: false,
+      characterChat: true,
+      aiPrioritySpeed: false,
+      
+      // Telegram Bot
+      telegramLinking: true,
+      telegramViewScripts: true,
+      telegramViewCharacters: true,
+      telegramChatMessagesPerDay: 100,
+      telegramConversationHistory: true,
+      
+      // Collaboration
+      collaboration: true,
+      maxCollaborators: 1,
+      rolePermissions: false,
+      commentSystem: true,
+      versionHistory: true,
+      
+      // Extras
+      prioritySupport: false,
+      earlyAccess: false,
+      customAIModel: false,
+      apiAccess: false,
+    },
+    featureList: [
+      '5 scripts',
+      'Industry-standard formatting',
+      'Export to PDF, TXT',
+      'Auto-save',
+      'Scene generation (50/month)',
+      'AI autocomplete for scenes',
+      'Telegram bot with history',
+      'Character chat: 100 messages/day',
+      'Basic collaboration (1 seat)',
+      'Comment system',
+      'Version history (7 days)',
+    ],
+    limitations: [
+      'No dialogue feedback',
+      'Limited scripts',
+      'Standard AI speed',
+      'No weekly backups',
+    ]
+  },
+  pro: {
+    id: 'pro',
+    name: 'Pro',
+    description: 'For serious writers and teams',
+    priceMonthlyMWK: Math.round(19.99 * USD_TO_MWK),
+    priceYearlyMWK: Math.round(199 * USD_TO_MWK),
+    priceMonthlyUSD: 19.99,
+    priceYearlyUSD: 199,
+    currency: 'MWK',
+    features: {
+      // Script Writing
+      maxScripts: -1,
+      industryFormatting: true,
+      exportFormats: ['PDF', 'TXT', 'FDX'],
       autoSave: true,
       weeklyBackup: true,
       
       // AI Features
-      sceneGenerationsPerMonth: -1, // unlimited
+      sceneGenerationsPerMonth: 200,
       aiAutocomplete: true,
       dialogueFeedback: true,
       characterChat: true,
@@ -100,11 +171,80 @@ export const PRICING_PLANS = {
       telegramLinking: true,
       telegramViewScripts: true,
       telegramViewCharacters: true,
-      telegramChatMessagesPerDay: -1, // unlimited
-      telegramConversationHistory: true, // 30 days saved
+      telegramChatMessagesPerDay: -1,
+      telegramConversationHistory: true,
       
       // Collaboration
       collaboration: true,
+      maxCollaborators: 3,
+      rolePermissions: true,
+      commentSystem: true,
+      versionHistory: true,
+      
+      // Extras
+      prioritySupport: true,
+      earlyAccess: true,
+      customAIModel: false,
+      apiAccess: true,
+    },
+    featureList: [
+      'UNLIMITED scripts',
+      'Industry-standard formatting',
+      'Export to PDF, TXT, Final Draft (FDX)',
+      'Auto-save + weekly backup',
+      'Scene generation (200/month)',
+      'AI autocomplete for scenes',
+      'Dialogue feedback scoring',
+      'UNLIMITED character chat',
+      'Priority AI response speed',
+      'Full conversation history',
+      'Collaboration (3 seats)',
+      'Role-based permissions',
+      'Comment system',
+      'Version history (30 days)',
+      'Priority email support',
+      'Early access to features',
+      'API access (rate limited)',
+    ],
+    limitations: [
+      'Limited API rate',
+      'No custom AI model',
+    ]
+  },
+  studio: {
+    id: 'studio',
+    name: 'Studio',
+    description: 'For production teams and agencies',
+    priceMonthlyMWK: Math.round(35 * USD_TO_MWK),
+    priceYearlyMWK: Math.round(350 * USD_TO_MWK),
+    priceMonthlyUSD: 35,
+    priceYearlyUSD: 350,
+    currency: 'MWK',
+    features: {
+      // Script Writing
+      maxScripts: -1,
+      industryFormatting: true,
+      exportFormats: ['PDF', 'TXT', 'FDX', 'DOCX'],
+      autoSave: true,
+      weeklyBackup: true,
+      
+      // AI Features
+      sceneGenerationsPerMonth: -1,
+      aiAutocomplete: true,
+      dialogueFeedback: true,
+      characterChat: true,
+      aiPrioritySpeed: true,
+      
+      // Telegram Bot
+      telegramLinking: true,
+      telegramViewScripts: true,
+      telegramViewCharacters: true,
+      telegramChatMessagesPerDay: -1,
+      telegramConversationHistory: true,
+      
+      // Collaboration
+      collaboration: true,
+      maxCollaborators: 5,
       rolePermissions: true,
       commentSystem: true,
       versionHistory: true,
@@ -113,27 +253,30 @@ export const PRICING_PLANS = {
       prioritySupport: true,
       earlyAccess: true,
       customAIModel: true,
+      apiAccess: true,
+      dedicatedSupport: true,
+      customBranding: true,
     },
     featureList: [
       'UNLIMITED scripts',
       'Industry-standard formatting',
-      'Export to PDF, TXT, DOCX',
-      'Auto-save',
-      'Weekly automatic backup',
+      'Export to PDF, TXT, FDX, DOCX',
+      'Auto-save + weekly backup',
       'UNLIMITED scene generation',
       'AI autocomplete for scenes',
       'Dialogue feedback scoring',
-      'Character development chat',
-      'Priority AI response speed',
       'UNLIMITED character chat',
-      'Conversation history (30 days)',
-      'Real-time collaboration',
+      'Priority AI response speed',
+      'Full conversation history',
+      'Collaboration (5 seats + $5/seat)',
       'Role-based permissions',
       'Comment system',
-      'Version history',
-      'Priority support',
-      'Early access to new features',
+      'Version history (90 days)',
+      'Dedicated support + onboarding',
+      'Early access to features',
+      'Full API access',
       'Custom AI model selection',
+      'Custom branding on exports',
     ],
     limitations: []
   }
@@ -223,6 +366,20 @@ export function initPaymentsDb() {
     )
   `);
 
+  // Migrations for databases created before the current schema
+  for (const migration of [
+    "ALTER TABLE subscriptions ADD COLUMN cancel_at_period_end INTEGER DEFAULT 0",
+    "ALTER TABLE ai_usage ADD COLUMN ai_autocomplete_calls INTEGER DEFAULT 0",
+    "ALTER TABLE payments ADD COLUMN plan_id TEXT",
+    "ALTER TABLE payments ADD COLUMN billing_cycle TEXT DEFAULT 'monthly'",
+    "ALTER TABLE payments ADD COLUMN tx_ref TEXT",
+    "ALTER TABLE payments ADD COLUMN paychangu_tx_id TEXT",
+    "ALTER TABLE payments ADD COLUMN paychangu_checkout_url TEXT",
+  ]) {
+    try { db.run(migration); } catch { /* Column already exists - fine */ }
+  }
+  try { db.run("CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_tx_ref ON payments(tx_ref) WHERE tx_ref IS NOT NULL"); } catch {}
+
   // Insert default plans if not exist
   const existingPlans = db.query('SELECT COUNT(*) as count FROM subscription_plans').get() as any;
   if (!existingPlans || existingPlans.count === 0) {
@@ -248,6 +405,30 @@ export function initPaymentsDb() {
         JSON.stringify(plan.limitations),
       ]);
     }
+  } else {
+    // Update existing plans with new pricing/features
+    for (const [id, plan] of Object.entries(PRICING_PLANS)) {
+      db.run(`
+        UPDATE subscription_plans SET
+          name = ?, description = ?,
+          price_monthly_mwk = ?, price_yearly_mwk = ?,
+          price_monthly_usd = ?, price_yearly_usd = ?,
+          currency = ?, features = ?, feature_list = ?, limitations = ?
+        WHERE id = ?
+      `, [
+        plan.name,
+        plan.description,
+        plan.priceMonthlyMWK,
+        plan.priceYearlyMWK,
+        plan.priceMonthlyUSD,
+        plan.priceYearlyUSD,
+        plan.currency,
+        JSON.stringify(plan.features),
+        JSON.stringify(plan.featureList),
+        JSON.stringify(plan.limitations),
+        id,
+      ]);
+    }
   }
 
   // Create default free subscription for all users without one
@@ -257,6 +438,18 @@ export function initPaymentsDb() {
     FROM users 
     WHERE id NOT IN (SELECT user_id FROM subscriptions)
   `);
+
+  // Migrations for databases created before the current schema
+  for (const migration of [
+    'ALTER TABLE subscriptions ADD COLUMN cancel_at_period_end INTEGER DEFAULT 0',
+    'ALTER TABLE ai_usage ADD COLUMN ai_autocomplete_calls INTEGER DEFAULT 0',
+  ]) {
+    try {
+      db.run(migration);
+    } catch {
+      // Column already exists - fine
+    }
+  }
 
   console.log('Payments database initialized');
 }
@@ -319,25 +512,20 @@ export async function initiatePayment(params: {
 }) {
   const { userId, planId, billingCycle = 'monthly', email } = params;
   const plan = PRICING_PLANS[planId as keyof typeof PRICING_PLANS];
-  if (!plan) {
-    return { error: 'Invalid plan' };
-  }
+  if (!plan) return { error: 'Invalid plan' };
 
   const amount = billingCycle === 'yearly' ? plan.priceYearlyMWK : plan.priceMonthlyMWK;
   const amountUSD = billingCycle === 'yearly' ? plan.priceYearlyUSD : plan.priceMonthlyUSD;
   const txRef = `SF-${Date.now()}-${userId.substring(0, 8)}`;
-  const paymentId = `pay_${Date.now()}`;
 
-  // For test mode (no PayChangu secret key)
   if (!PAYCHANGU_SECRET_KEY) {
     db.run(`
-      INSERT INTO payments (user_id, plan_id, amount, currency, status, billing_cycle, tx_ref)
-      VALUES (?, ?, ?, 'MWK', 'pending', ?, ?)
-    `, [userId, planId, amount, billingCycle, txRef]);
-
+      INSERT INTO payments (user_id, tier, plan_id, amount, currency, status, billing_cycle, tx_ref, duration_months)
+      VALUES (?, ?, ?, ?, 'MWK', 'pending', ?, ?, ?)
+    `, [userId, planId, planId, amount, billingCycle, txRef, billingCycle === 'yearly' ? 12 : 1]);
     return {
       tx_ref: txRef,
-      checkout_url: `https://scriptflow-zaro.zocomputer.io/pricing?test=1&ref=${txRef}`,
+      checkout_url: `${PUBLIC_URL}/pricing?test=1&ref=${txRef}`,
       amount,
       amount_usd: amountUSD,
       currency: 'MWK',
@@ -355,85 +543,77 @@ export async function initiatePayment(params: {
         'Authorization': `Bearer ${PAYCHANGU_SECRET_KEY}`,
       },
       body: JSON.stringify({
-        amount: amount,
+        amount,
         currency: 'MWK',
-        email: email,
-        first_name: email.split('@')[0],
+        email,
+        first_name: email.split('@')[0] || 'User',
         last_name: 'User',
         tx_ref: txRef,
-        callback_url: 'https://scriptflow-zaro.zocomputer.io/api/payments/webhook',
-        return_url: `https://scriptflow-zaro.zocomputer.io/pricing?success=1&ref=${txRef}`,
+        callback_url: `${PUBLIC_URL}/api/payments/webhook`,
+        return_url: `${PUBLIC_URL}/pricing?success=1&ref=${txRef}`,
         customization: {
           title: `ScriptFlow ${plan.name}`,
           description: `${billingCycle === 'yearly' ? 'Annual' : 'Monthly'} ${plan.name} Subscription`,
-          logo: 'https://scriptflow-zaro.zocomputer.io/logo.png',
         },
-        meta: {
-          user_id: userId,
-          plan_id: planId,
-          billing_cycle: billingCycle,
-        },
+        meta: { user_id: userId, plan_id: planId, billing_cycle: billingCycle },
       }),
     });
 
-    const data = await response.json();
+    const data: any = await response.json();
+    const checkoutUrl = data?.data?.checkout_url || data?.checkout_url;
 
-    if (data.status === 'success' && data.data?.checkout_url) {
+    if (data.status === 'success' && checkoutUrl) {
       db.run(`
-        INSERT INTO payments (user_id, plan_id, amount, currency, status, billing_cycle, tx_ref, paychangu_tx_id, paychangu_checkout_url)
-        VALUES (?, ?, ?, 'MWK', 'pending', ?, ?, ?, ?)
-      `, [userId, planId, amount, billingCycle, txRef, data.data?.tx_ref || data.data?.data?.tx_ref, data.data.checkout_url]);
+        INSERT INTO payments (user_id, tier, plan_id, amount, currency, status, billing_cycle, tx_ref, paychangu_tx_id, paychangu_checkout_url, duration_months)
+        VALUES (?, ?, ?, ?, 'MWK', 'pending', ?, ?, ?, ?, ?)
+      `, [userId, planId, planId, amount, billingCycle, txRef, data?.data?.tx_ref || txRef, checkoutUrl, billingCycle === 'yearly' ? 12 : 1]);
 
-      return {
-        success: true,
-        tx_ref: txRef,
-        checkout_url: data.data.checkout_url,
-        amount,
-        currency: 'MWK',
-      };
+      return { success: true, tx_ref: txRef, checkout_url: checkoutUrl, amount, currency: 'MWK' };
     }
 
-    return { error: data.message || 'Payment initiation failed' };
+    console.error('PayChangu initiate failed:', JSON.stringify(data));
+    return { error: data?.message || data?.error || 'Payment initiation failed' };
   } catch (error: any) {
     console.error('PayChangu error:', error);
     return { error: 'Payment service unavailable' };
   }
 }
 
-// Handle successful payment - update payment and subscription
 export function handleSuccessfulPayment(txRef: string, data: any) {
   const payment = db.query('SELECT * FROM payments WHERE tx_ref = ?').get(txRef) as any;
-  
   if (!payment) {
     console.error('Payment not found for txRef:', txRef);
     return false;
   }
 
-  const plan = PRICING_PLANS[payment.plan_id as keyof typeof PRICING_PLANS];
-  const durationMonths = payment.billing_cycle === 'yearly' ? 12 : 1;
+  const planId = payment.plan_id || payment.tier || 'starter';
+  const billingCycle = payment.billing_cycle || 'monthly';
+  const periodExpr = billingCycle === 'yearly' ? "datetime('now', '+12 months')" : "datetime('now', '+1 month')";
 
-  // Update payment status
-  db.run(`
-    UPDATE payments SET status = 'success', completed_at = datetime('now')
-    WHERE tx_ref = ?
-  `, [txRef]);
+  db.run(`UPDATE payments SET status = 'success', completed_at = datetime('now') WHERE tx_ref = ?`, [txRef]);
 
-  // Update subscription
-  const periodEnd = durationMonths === 12 
-    ? "datetime('now', '+12 months')"
-    : "datetime('now', '+1 month')";
-
-  db.run(`
-    UPDATE subscriptions SET 
-      plan_id = ?,
-      status = 'active',
-      billing_cycle = ?,
-      current_period_start = datetime('now'),
-      current_period_end = ${periodEnd},
-      updated_at = datetime('now'),
-      cancelled_at = NULL
-    WHERE user_id = ?
-  `, [payment.plan_id, payment.billing_cycle, payment.user_id]);
+  // Ensure a subscription row exists, then activate it
+  const existing = db.query('SELECT id FROM subscriptions WHERE user_id = ?').get(payment.user_id) as any;
+  if (!existing) {
+    const subId = `sub_${Date.now()}_${String(payment.user_id).substring(0, 8)}`;
+    db.run(`
+      INSERT INTO subscriptions (id, user_id, plan_id, status, billing_cycle, current_period_start, current_period_end, cancel_at_period_end)
+      VALUES (?, ?, ?, 'active', ?, datetime('now'), ${periodExpr}, 0)
+    `, [subId, payment.user_id, planId, billingCycle]);
+  } else {
+    db.run(`
+      UPDATE subscriptions SET 
+        plan_id = ?,
+        status = 'active',
+        billing_cycle = ?,
+        current_period_start = datetime('now'),
+        current_period_end = ${periodExpr},
+        updated_at = datetime('now'),
+        cancelled_at = NULL,
+        cancel_at_period_end = 0
+      WHERE user_id = ?
+    `, [planId, billingCycle, payment.user_id]);
+  }
 
   console.log(`Payment ${txRef} completed for user ${payment.user_id}`);
   return true;
@@ -530,9 +710,10 @@ export function canUseFeature(userId: string, feature: string): { allowed: boole
       
       const scripts = db.query('SELECT COUNT(*) as count FROM scripts WHERE user_id = ?').get(userId) as any;
       if (scripts.count >= plan.features.maxScripts) {
+        const tierNames = { free: 'Starter', starter: 'Pro', pro: 'Studio' };
         return { 
           allowed: false, 
-          reason: `Free tier limited to ${plan.features.maxScripts} script. Upgrade to Premium for unlimited scripts.`,
+          reason: `${plan.name} limited to ${plan.features.maxScripts} scripts. Upgrade to ${tierNames[tier as keyof typeof tierNames] || 'Pro'} for unlimited scripts.`,
           limit: plan.features.maxScripts,
           used: scripts.count,
         };
@@ -550,9 +731,10 @@ export function canUseFeature(userId: string, feature: string): { allowed: boole
 
       const used = usage?.scene_generations || 0;
       if (used >= plan.features.sceneGenerationsPerMonth) {
+        const tierNames = { free: 'Starter', starter: 'Pro', pro: 'Studio' };
         return { 
           allowed: false, 
-          reason: `Free tier limited to ${plan.features.sceneGenerationsPerMonth} scene generations/month. Upgrade to Premium for unlimited.`,
+          reason: `${plan.name} limited to ${plan.features.sceneGenerationsPerMonth} scene generations/month. Upgrade to ${tierNames[tier as keyof typeof tierNames] || 'Pro'} for more.`,
           limit: plan.features.sceneGenerationsPerMonth,
           used,
         };
@@ -573,9 +755,10 @@ export function canUseFeature(userId: string, feature: string): { allowed: boole
 
       const used = usage?.chat_messages || 0;
       if (used >= plan.features.telegramChatMessagesPerDay) {
+        const tierNames = { free: 'Starter', starter: 'Pro', pro: 'Studio' };
         return { 
           allowed: false, 
-          reason: `Daily message limit reached (${plan.features.telegramChatMessagesPerDay}). Upgrade to Premium for unlimited chat!`,
+          reason: `Daily message limit reached (${plan.features.telegramChatMessagesPerDay}). Upgrade to ${tierNames[tier as keyof typeof tierNames] || 'Pro'} for unlimited chat!`,
           limit: plan.features.telegramChatMessagesPerDay,
           used,
         };
@@ -587,8 +770,53 @@ export function canUseFeature(userId: string, feature: string): { allowed: boole
       if (!plan.features.collaboration) {
         return { 
           allowed: false, 
-          reason: 'Collaboration is a Premium feature. Upgrade to collaborate on scripts.',
+          reason: 'Collaboration requires Starter plan or higher. Upgrade to collaborate on scripts.',
         };
+      }
+      
+      // Check collaborator count if applicable
+      if (plan.features.maxCollaborators > 0) {
+        const collabCount = db.query(`
+          SELECT COUNT(*) as count FROM script_collaborators WHERE script_id IN (
+            SELECT id FROM scripts WHERE user_id = ?
+          )
+        `).get(userId) as any;
+        
+        if (collabCount.count >= plan.features.maxCollaborators) {
+          return {
+            allowed: false,
+            reason: `${plan.name} allows up to ${plan.features.maxCollaborators} collaborator${plan.features.maxCollaborators > 1 ? 's' : ''}. Upgrade for more seats.`,
+            limit: plan.features.maxCollaborators,
+            used: collabCount.count,
+          };
+        }
+      }
+      return { allowed: true };
+    }
+
+    case 'add_collaborator': {
+      if (!plan.features.collaboration) {
+        return { 
+          allowed: false, 
+          reason: 'Collaboration requires Starter plan or higher. Upgrade to add collaborators.',
+        };
+      }
+      
+      if (plan.features.maxCollaborators > 0) {
+        const collabCount = db.query(`
+          SELECT COUNT(*) as count FROM script_collaborators WHERE script_id IN (
+            SELECT id FROM scripts WHERE user_id = ?
+          )
+        `).get(userId) as any;
+        
+        if (collabCount.count >= plan.features.maxCollaborators) {
+          return {
+            allowed: false,
+            reason: `${plan.name} allows up to ${plan.features.maxCollaborators} collaborator${plan.features.maxCollaborators > 1 ? 's' : ''}. Upgrade for more seats.`,
+            limit: plan.features.maxCollaborators,
+            used: collabCount.count,
+          };
+        }
       }
       return { allowed: true };
     }
@@ -597,7 +825,7 @@ export function canUseFeature(userId: string, feature: string): { allowed: boole
       if (!plan.features.aiAutocomplete) {
         return { 
           allowed: false, 
-          reason: 'AI Autocomplete is a Premium feature. Upgrade for AI-powered scene completion.',
+          reason: 'AI Autocomplete requires Starter plan or higher. Upgrade for AI-powered scene completion.',
         };
       }
       return { allowed: true };
@@ -607,7 +835,7 @@ export function canUseFeature(userId: string, feature: string): { allowed: boole
       if (!plan.features.dialogueFeedback) {
         return { 
           allowed: false, 
-          reason: 'Dialogue Feedback is a Premium feature. Upgrade for AI dialogue scoring.',
+          reason: 'Dialogue Feedback requires Pro plan or higher. Upgrade for AI dialogue scoring.',
         };
       }
       return { allowed: true };
@@ -617,7 +845,37 @@ export function canUseFeature(userId: string, feature: string): { allowed: boole
       if (!plan.features.weeklyBackup) {
         return { 
           allowed: false, 
-          reason: 'Weekly backup is a Premium feature. Upgrade for automatic backups.',
+          reason: 'Weekly backup requires Pro plan or higher. Upgrade for automatic backups.',
+        };
+      }
+      return { allowed: true };
+    }
+
+    case 'api_access': {
+      if (!plan.features.apiAccess) {
+        return { 
+          allowed: false, 
+          reason: 'API access requires Pro plan or higher. Upgrade for API access.',
+        };
+      }
+      return { allowed: true };
+    }
+
+    case 'custom_ai_model': {
+      if (!plan.features.customAIModel) {
+        return { 
+          allowed: false, 
+          reason: 'Custom AI model selection requires Studio plan. Upgrade for model flexibility.',
+        };
+      }
+      return { allowed: true };
+    }
+
+    case 'priority_speed': {
+      if (!plan.features.aiPrioritySpeed) {
+        return { 
+          allowed: false, 
+          reason: 'Priority AI speed requires Pro plan or higher. Upgrade for faster responses.',
         };
       }
       return { allowed: true };
@@ -644,6 +902,16 @@ export function incrementUsage(userId: string, feature: string) {
       break;
 
     case 'ai_autocomplete':
+      db.run(`
+        INSERT INTO ai_usage (user_id, month_year, ai_autocomplete_calls)
+        VALUES (?, ?, 1)
+        ON CONFLICT(user_id, month_year) DO UPDATE SET 
+          ai_autocomplete_calls = ai_autocomplete_calls + 1,
+          updated_at = datetime('now')
+      `, [userId, monthYear]);
+      break;
+
+    case 'ai_chat':
       db.run(`
         INSERT INTO ai_usage (user_id, month_year, ai_autocomplete_calls)
         VALUES (?, ?, 1)
@@ -682,7 +950,7 @@ export function incrementTelegramUsage(telegramId: string): { allowed: boolean; 
   if (used >= plan.features.telegramChatMessagesPerDay) {
     return { 
       allowed: false, 
-      reason: `Daily message limit reached (${plan.features.telegramChatMessagesPerDay}). Upgrade to Premium for unlimited chat!`,
+      reason: `Daily message limit reached (${plan.features.telegramChatMessagesPerDay}). Upgrade to Pro for unlimited chat!`,
     };
   }
 

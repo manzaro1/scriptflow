@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { logger } from 'hono/logger';
+import authRoutes from './routes/auth';
 import { z } from 'zod';
 import { initDb, db } from './db';
 import {
@@ -11,9 +12,11 @@ import {
   generateUserId,
   generateScriptId,
 } from './auth';
-import { isAdmin, getAllUsers, getAllScripts, getStats, executeQuery, deleteUser, deleteScript } from './admin';
+import { isAdmin, getAllUsers, getAllScripts, getStats, getWaitlist, addWaitlistEntry, markWaitlistInvited, executeQuery, deleteUser, deleteScript, setUserAdmin } from './admin';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { handleTelegramWebhook } from './telegram';
+import { sendScriptBackupEmail, sendWaitlistInviteEmail } from './agentmail';
+import { isAdminLockedOut, recordAdminFailure, clearAdminFailures } from './security';
 import {
   initPaymentsDb,
   initiatePayment,
@@ -30,12 +33,27 @@ import {
   PRICING_PLANS,
 } from './payments';
 
+import { publishJob, busAvailable, subscribeJob } from './nats-bus';
+import { createJob as registerJob, getJob, queueStoryboardJob, onJobEvent, jobSnapshot } from './jobs';
+import { runStoryboardCore } from './storyboard-core';
+
 initDb();
 initPaymentsDb();
 
 const app = new Hono();
+
+const collaboratorInviteSchema = z.object({
+  email: z.string().trim().email().max(254),
+  role: z.enum(['editor', 'viewer']).optional(),
+}).strict();
+const collaboratorRoleSchema = z.object({
+  role: z.enum(['editor', 'viewer']),
+}).strict();
 app.use(cors({ origin: '*', allowHeaders: ['Authorization', 'Content-Type'] }));
 app.use(logger());
+
+// Mount modular auth routes (forgot/reset/profile etc)
+app.route('/api/auth', authRoutes);
 
 // Auth middleware
 const authMiddleware = async (c: any, next: any) => {
@@ -49,138 +67,113 @@ const authMiddleware = async (c: any, next: any) => {
     return c.json({ error: 'Invalid token' }, 401);
   }
   c.set('user', payload);
+  // lightweight last-seen touch (throttled by minute in SQL)
+  try {
+    db.query("UPDATE users SET last_seen_at = CURRENT_TIMESTAMP WHERE id = ? AND (last_seen_at IS NULL OR last_seen_at < datetime('now', '-5 minutes'))").run(payload.userId);
+  } catch {}
   await next();
 };
 
-// Admin middleware
+// Admin middleware — strict: valid token + live admin flag + brute-force lockout + no-store
 const adminMiddleware = async (c: any, next: any) => {
+  c.header('Cache-Control', 'no-store');
+  c.header('X-Frame-Options', 'DENY');
+  c.header('X-Content-Type-Options', 'nosniff');
+
+  const ip = c.req.header('x-forwarded-for') || c.req.header('x-real-ip') || 'unknown';
+  if (isAdminLockedOut(ip)) {
+    return c.json({ error: 'Too many failed admin attempts. Try again later.' }, 429);
+  }
+
   const auth = c.req.header('authorization');
   if (!auth?.startsWith('Bearer ')) {
+    recordAdminFailure(ip);
     return c.json({ error: 'Unauthorized' }, 401);
   }
   const token = auth.slice(7);
   const payload = verifyToken(token);
   if (!payload) {
+    recordAdminFailure(ip);
     return c.json({ error: 'Invalid token' }, 401);
   }
+  // Re-check admin flag from DB on every request (never trust the token claims alone).
   if (!isAdmin(payload.userId)) {
+    recordAdminFailure(ip);
     return c.json({ error: 'Admin access required' }, 403);
   }
+  clearAdminFailures(ip);
   c.set('user', payload);
   await next();
 };
 
 // ==================== AUTH ROUTES ====================
 
-// Sign up
-app.post('/api/auth/signup', async (c) => {
-  const body = await c.req.json();
-  const { email, password } = body;
-
-  if (!email || !password) {
-    return c.json({ error: 'Email and password required' }, 400);
-  }
-
-  // Check if user exists
-  const checkStmt = db.query('SELECT id FROM users WHERE email = ?');
-  const existing = checkStmt.get(email);
-  if (existing) {
-    return c.json({ error: 'User already exists' }, 409);
-  }
-
-  const id = generateUserId();
-  const passwordHash = await hashPassword(password);
-
-  const insertStmt = db.query('INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)');
-  insertStmt.run(id, email, passwordHash);
-
-  const token = generateToken(id, email);
-  return c.json({ user: { id, email }, token }, 201);
-});
-
-// Sign in
-app.post('/api/auth/signin', async (c) => {
-  const body = await c.req.json();
-  const { email, password } = body;
-
-  if (!email || !password) {
-    return c.json({ error: 'Email and password required' }, 400);
-  }
-
-  const stmt = db.query('SELECT * FROM users WHERE email = ?');
-  const user = stmt.get(email) as any;
-  if (!user) {
-    return c.json({ error: 'Invalid credentials' }, 401);
-  }
-
-  const valid = await verifyPassword(password, user.password_hash);
-  if (!valid) {
-    return c.json({ error: 'Invalid credentials' }, 401);
-  }
-
-  const token = generateToken(user.id, user.email);
-  return c.json({ user: { id: user.id, email: user.email }, token });
-});
-
-// Google sign-in
-app.post('/api/auth/google', async (c) => {
-  const { credential } = await c.req.json();
-
-  if (!credential) {
-    return c.json({ error: 'Google credential required' }, 400);
-  }
-
-  // Verify the Google ID token by calling Google's tokeninfo endpoint
-  let googleRes;
-  try {
-    googleRes = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${credential}`, {
-      signal: AbortSignal.timeout(10000),
-    });
-  } catch (err: any) {
-    console.error('[Google Auth] Token verification failed:', err.message);
-    if (err.name === 'TimeoutError') {
-      return c.json({ error: 'Google verification timeout - please try again' }, 504);
-    }
-    return c.json({ error: 'Google authentication failed' }, 502);
-  }
-  if (!googleRes.ok) {
-    return c.json({ error: 'Invalid Google token' }, 401);
-  }
-
-  const googleUser = await googleRes.json() as { email?: string; sub?: string };
-  const email = googleUser.email;
-  if (!email) {
-    return c.json({ error: 'No email in Google token' }, 400);
-  }
-
-  // Check if user exists
-  const checkStmt = db.query('SELECT * FROM users WHERE email = ?');
-  const existing = checkStmt.get(email) as any;
-
-  if (existing) {
-    // User exists — sign them in
-    const token = generateToken(existing.id, existing.email);
-    return c.json({ user: { id: existing.id, email: existing.email }, token });
-  }
-
-  // New user — create account (no password)
-  const id = generateUserId();
-  const insertStmt = db.query('INSERT INTO users (id, email, password_hash) VALUES (?, ?, ?)');
-  insertStmt.run(id, email, null);
-
-  const token = generateToken(id, email);
-  return c.json({ user: { id, email }, token }, 201);
-});
-
-// Get current user
-app.get('/api/auth/user', authMiddleware, (c) => {
-  const user = c.get('user');
-  return c.json({ id: user.userId, email: user.email });
-});
+// Auth routes are handled by ./routes/auth (mounted above).
 
 // ==================== SCRIPTS ROUTES ====================
 
-// List user's scripts
+// Notifications - list user's notifications
+app.get('/api/notifications', authMiddleware, (c) => {
+  const user = c.get('user');
+  const rows = db.query(
+    'SELECT id, user_id, title, message, type, is_read, link, created_at FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 100'
+  ).all(user.userId) as any[];
+  return c.json(rows.map((row) => ({ ...row, is_read: Boolean(row.is_read) })));
+});
+
+app.patch('/api/notifications/:id/read', authMiddleware, (c) => {
+  const user = c.get('user');
+  const result = db.query('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?')
+    .run(c.req.param('id'), user.userId);
+  if (result.changes === 0) return c.json({ error: 'Notification not found' }, 404);
+  return c.json({ success: true });
+});
+
+app.post('/api/notifications/read-all', authMiddleware, (c) => {
+  const user = c.get('user');
+  db.query('UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0').run(user.userId);
+  return c.json({ success: true });
+});
+
+app.get('/api/scripts/:id/call-sheet', authMiddleware, (c) => {
+  const user = c.get('user');
+  const scriptId = c.req.param('id');
+  const script = db.query('SELECT user_id FROM scripts WHERE id = ?').get(scriptId) as any;
+  if (!script) return c.json({ error: 'Script not found' }, 404);
+  if (script.user_id !== user.userId) {
+    const collaborator = db.query('SELECT id FROM script_collaborators WHERE script_id = ? AND user_id = ?').get(scriptId, user.userId);
+    if (!collaborator) return c.json({ error: 'Script not found' }, 404);
+  }
+  const row = db.query('SELECT schedule, cast_calls, weather FROM call_sheets WHERE script_id = ?').get(scriptId) as any;
+  if (!row) return c.json(null);
+  return c.json({
+    schedule: JSON.parse(row.schedule || '[]'),
+    cast_calls: JSON.parse(row.cast_calls || '[]'),
+    weather: JSON.parse(row.weather || '{}'),
+  });
+});
+
+app.put('/api/scripts/:id/call-sheet', authMiddleware, async (c) => {
+  const user = c.get('user');
+  const scriptId = c.req.param('id');
+  const script = db.query('SELECT user_id FROM scripts WHERE id = ?').get(scriptId) as any;
+  if (!script) return c.json({ error: 'Script not found' }, 404);
+  if (script.user_id !== user.userId) {
+    const collaborator = db.query("SELECT id FROM script_collaborators WHERE script_id = ? AND user_id = ? AND role = 'editor'").get(scriptId, user.userId);
+    if (!collaborator) return c.json({ error: 'Permission denied' }, 403);
+  }
+  const body = await c.req.json().catch(() => null);
+  if (!body || !Array.isArray(body.schedule) || !Array.isArray(body.cast_calls) || typeof body.weather !== 'object' || body.weather === null) {
+    return c.json({ error: 'Invalid call sheet data' }, 400);
+  }
+  db.query(`INSERT INTO call_sheets (script_id, user_id, schedule, cast_calls, weather, updated_at)
+    VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(script_id) DO UPDATE SET user_id = excluded.user_id, schedule = excluded.schedule,
+      cast_calls = excluded.cast_calls, weather = excluded.weather, updated_at = CURRENT_TIMESTAMP`)
+    .run(scriptId, user.userId, JSON.stringify(body.schedule), JSON.stringify(body.cast_calls), JSON.stringify(body.weather));
+  return c.json({ success: true });
+});
+
 app.get('/api/scripts', authMiddleware, (c) => {
   const user = c.get('user');
   
@@ -232,6 +225,11 @@ app.post('/api/scripts', authMiddleware, async (c) => {
   const user = c.get('user');
   const body = await c.req.json();
   const { title, author, content } = body;
+
+  const limit = canUseFeature(user.userId, 'create_script');
+  if (!limit.allowed) {
+    return c.json({ error: limit.reason || 'Script limit reached. Upgrade your plan to create more scripts.', code: 'PLAN_LIMIT', upgradeUrl: '/pricing' }, 403);
+  }
 
   const id = generateScriptId();
   const now = new Date().toISOString();
@@ -317,15 +315,62 @@ app.delete('/api/scripts/:id', authMiddleware, (c) => {
   return c.json({ success: true });
 });
 
+// Backup script to user's email
+app.post('/api/scripts/:id/email-backup', authMiddleware, async (c) => {
+  const user = c.get('user');
+  const id = c.req.param('id');
+  const body = await c.req.json().catch(() => ({} as any));
+  const origin = (c.req.header('origin') || process.env.SCRIPTFLOW_PUBLIC_URL || 'https://www.skriptflo.com').replace(/\/$/, '');
+
+  const script = db.query('SELECT * FROM scripts WHERE id = ?').get(id) as any;
+  if (!script) return c.json({ error: 'Not found' }, 404);
+
+  // Owner or collaborator can backup
+  if (script.user_id !== user.userId) {
+    const collab = db.query('SELECT role FROM script_collaborators WHERE script_id = ? AND user_id = ?').get(id, user.userId) as any;
+    if (!collab) return c.json({ error: 'Not found' }, 404);
+  }
+
+  const u = db.query('SELECT email FROM users WHERE id = ?').get(user.userId) as any;
+  const toEmail = (body?.email && String(body.email).trim()) || u?.email;
+  if (!toEmail) return c.json({ error: 'No email address found for user' }, 400);
+
+  const result = await sendScriptBackupEmail(toEmail, script.title || 'Untitled Script', script.content || '', script.id, origin);
+  if (!result.success) return c.json({ error: result.error || 'Failed to send backup email' }, 500);
+  return c.json({ success: true, email: toEmail, scriptId: id, title: script.title });
+});
+
+// Backup all user's scripts to their email
+app.post('/api/scripts/email-backup-all', authMiddleware, async (c) => {
+  const user = c.get('user');
+  const body = await c.req.json().catch(() => ({} as any));
+  const origin = (c.req.header('origin') || process.env.SCRIPTFLOW_PUBLIC_URL || 'https://www.skriptflo.com').replace(/\/$/, '');
+  const u = db.query('SELECT email FROM users WHERE id = ?').get(user.userId) as any;
+  const toEmail = (body?.email && String(body.email).trim()) || u?.email;
+  if (!toEmail) return c.json({ error: 'No email address found for user' }, 400);
+
+  const owned = db.query('SELECT * FROM scripts WHERE user_id = ? ORDER BY updated_at DESC').all(user.userId) as any[];
+  if (!owned.length) return c.json({ success: true, sent: 0, email: toEmail, message: 'No scripts to backup' });
+
+  let sent = 0;
+  const failed: any[] = [];
+  for (const script of owned) {
+    const result = await sendScriptBackupEmail(toEmail, script.title || 'Untitled Script', script.content || '', script.id, origin);
+    if (result.success) sent++;
+    else failed.push({ id: script.id, title: script.title, error: result.error });
+  }
+  return c.json({ success: failed.length === 0, sent, total: owned.length, failed, email: toEmail });
+});
+
 // ==================== COLLABORATORS ====================
 
 // Invite collaborator to a script (by email — user doesn't need to exist yet)
 app.post('/api/scripts/:id/collaborators', authMiddleware, async (c) => {
   const user = c.get('user');
   const scriptId = c.req.param('id');
-  const { email, role } = await c.req.json();
-
-  if (!email) return c.json({ error: 'Email is required' }, 400);
+  const parsed = collaboratorInviteSchema.safeParse(await c.req.json());
+  if (!parsed.success) return c.json({ error: 'A valid email and role (editor or viewer) are required' }, 400);
+  const { email, role = 'viewer' } = parsed.data;
 
   // Check ownership
   const checkStmt = db.query('SELECT user_id, title FROM scripts WHERE id = ?');
@@ -335,7 +380,7 @@ app.post('/api/scripts/:id/collaborators', authMiddleware, async (c) => {
   }
 
   // Can't invite yourself
-  if (email.toLowerCase() === user.email.toLowerCase()) {
+  if (email.toLowerCase() === String(user.email || '').toLowerCase()) {
     return c.json({ error: 'Cannot invite yourself' }, 400);
   }
 
@@ -351,7 +396,7 @@ app.post('/api/scripts/:id/collaborators', authMiddleware, async (c) => {
       scriptId,
       existingUser?.id || null,
       email.toLowerCase(),
-      role || 'viewer',
+      role,
       existingUser ? 'active' : 'pending'
     );
     return c.json({ success: true }, 201);
@@ -385,7 +430,9 @@ app.patch('/api/scripts/:id/collaborators/:collabId', authMiddleware, async (c) 
   const user = c.get('user');
   const scriptId = c.req.param('id');
   const collabId = c.req.param('collabId');
-  const { role } = await c.req.json();
+  const parsed = collaboratorRoleSchema.safeParse(await c.req.json());
+  if (!parsed.success) return c.json({ error: 'Role must be editor or viewer' }, 400);
+  const { role } = parsed.data;
 
   const checkStmt = db.query('SELECT user_id FROM scripts WHERE id = ?');
   const script = checkStmt.get(scriptId) as any;
@@ -394,7 +441,8 @@ app.patch('/api/scripts/:id/collaborators/:collabId', authMiddleware, async (c) 
   }
 
   const updateStmt = db.query('UPDATE script_collaborators SET role = ? WHERE id = ? AND script_id = ?');
-  updateStmt.run(role, collabId, scriptId);
+  const result = updateStmt.run(role, collabId, scriptId);
+  if (result.changes === 0) return c.json({ error: 'Collaborator not found' }, 404);
   return c.json({ success: true });
 });
 
@@ -449,9 +497,9 @@ app.get('/api/collaborators/count', authMiddleware, (c) => {
 app.get('/api/admin/ai-model', adminMiddleware, (c) => {
   return c.json({
     primary: {
-      provider: 'K2-Think',
-      model: process.env.AI_MODEL || 'MBZUAI-IFM/K2-Think-v2',
-      baseUrl: process.env.AI_BASE_URL || 'https://build-api.k2think.ai/v1',
+      provider: 'IFM K2-Horizon',
+      model: process.env.AI_MODEL || 'IFM/K2-Horizon-375B-A23B',
+      baseUrl: process.env.AI_BASE_URL || 'https://api.ifm.ai/v1',
       configured: !!(process.env.AI_API_KEY && process.env.AI_BASE_URL && process.env.AI_MODEL),
     },
     fallback: {
@@ -466,7 +514,7 @@ app.get('/api/admin/ai-model', adminMiddleware, (c) => {
       configured: !!process.env.NVIDIA_FALLBACK_KEY,
     },
     availableModels: [
-      { id: 'k2-think', name: 'K2-Think v2', provider: 'K2-Think', model: 'MBZUAI-IFM/K2-Think-v2' },
+      { id: 'k2-horizon', name: 'IFM K2-Horizon 375B', provider: 'IFM', model: 'IFM/K2-Horizon-375B-A23B' },
       { id: 'kimi-k2.5', name: 'Kimi K2.5', provider: 'NVIDIA', model: 'moonshotai/kimi-k2.5' },
       { id: 'qwen-3.5', name: 'Qwen 3.5 122B', provider: 'NVIDIA', model: 'qwen/qwen3.5-122b-a10b' },
     ],
@@ -482,7 +530,7 @@ app.get('/api/health/detailed', async (c) => {
     services: {
       database: 'unknown',
       ai: {
-        primary: { status: 'unknown', provider: 'K2-Think' },
+        primary: { status: 'unknown', provider: 'IFM K2-Horizon' },
         fallback: { status: 'unknown', provider: 'NVIDIA' },
       },
     },
@@ -519,13 +567,13 @@ app.get('/api/health/detailed', async (c) => {
     }
   };
 
-  // Check primary AI (K2-Think)
+  // Check primary AI (IFM K2-Horizon)
   if (process.env.AI_API_KEY && process.env.AI_BASE_URL && process.env.AI_MODEL) {
     health.services.ai.primary = await checkAI(
       process.env.AI_BASE_URL,
       process.env.AI_API_KEY,
       process.env.AI_MODEL,
-      'K2-Think'
+      'IFM-K2-Horizon'
     );
   } else {
     health.services.ai.primary = { status: 'not_configured' };
@@ -557,23 +605,35 @@ const AI_API_KEY = process.env.AI_API_KEY || '';
 const AI_BASE_URL = process.env.AI_BASE_URL || '';
 const AI_MODEL = process.env.AI_MODEL || '';
 
-// Normalize messages for providers that don't support all roles
+// Normalize messages for providers that don't support all roles / require extra fields
 function normalizeMessagesForProvider(messages: any[], providerName: string): any[] {
+  // IFM/K2-Horizon multi-turn: assistant history messages must include reasoning_content
+  if (providerName === 'IFM-K2-Horizon') {
+    return messages.map((msg: any) =>
+      msg.role === 'assistant' && msg.reasoning_content === undefined
+        ? { ...msg, reasoning_content: '' }
+        : msg
+    );
+  }
+
   // Some NVIDIA models don't support 'system' role - convert to user message
   if (providerName === 'NVIDIA-Fallback') {
     const normalized: any[] = [];
-    for (const msg of messages) {
+    for (let i = 0; i < messages.length; i++) {
+      const msg = messages[i];
       if (msg.role === 'system') {
         // Prepend system content to first user message
-        const firstUserIdx = messages.findIndex(m => m.role === 'user');
-        if (firstUserIdx === 0) {
-          normalized.push({ role: 'user', content: `[System: ${msg.content}]\n\n${messages[0].content}` });
+        const firstUserIdx = messages.findIndex((m: any) => m.role === 'user');
+        if (firstUserIdx === 0 && i === 0) {
+          normalized.push({ role: 'user', content: `[System: ${msg.content}]\n\n${messages[firstUserIdx].content}` });
         } else {
           normalized.push({ role: 'user', content: msg.content });
         }
       } else if (msg.role === 'assistant') {
         normalized.push({ role: 'assistant', content: msg.content });
       } else if (msg.role === 'user') {
+        // if we merged system into first user above, skip duplicating first user
+        if (messages[0]?.role === 'system' && i === 0) continue;
         normalized.push({ role: 'user', content: msg.content });
       }
     }
@@ -592,13 +652,17 @@ app.post('/api/ai/chat', authMiddleware, async (c) => {
     return c.json({ error: 'messages array is required' }, 400);
   }
 
-  // Try providers in order: Primary (K2-Think) -> Fallback (NVIDIA) -> Secondary Fallback
+  // Try providers in order: IFM K2-Horizon -> NVIDIA -> Local-Ollama (if enabled)
+  const ollamaModel = (process.env.LOCAL_MODEL || '').trim();
+  const ollamaBaseUrl = process.env.OLLAMA_BASE_URL || 'http://localhost:11434';
+  const ollamaNumCtx = parseInt(process.env.OLLAMA_NUM_CTX || '16384', 10);
+
   const providers = [
     {
-      name: 'K2-Think',
+      name: 'IFM-K2-Horizon',
       apiKey: process.env.AI_API_KEY,
-      baseUrl: process.env.AI_BASE_URL,
-      model: process.env.AI_MODEL,
+      baseUrl: process.env.AI_BASE_URL || 'https://api.ifm.ai/v1',
+      model: process.env.AI_MODEL || 'IFM/K2-Horizon-375B-A23B',
       timeout: 45000,
     },
     {
@@ -609,17 +673,61 @@ app.post('/api/ai/chat', authMiddleware, async (c) => {
       timeout: 60000,
     },
     {
-      name: 'NVIDIA-Fallback',
-      apiKey: process.env.NVIDIA_FALLBACK_KEY,
-      baseUrl: process.env.NVIDIA_BASE_URL || 'https://integrate.api.nvidia.com/v1',
-      model: process.env.NVIDIA_FALLBACK_MODEL || 'qwen/qwen3.5-122b-a10b',
-      timeout: 60000,
+      name: 'Local-Ollama',
+      enabled: !!ollamaModel,
+      baseUrl: ollamaBaseUrl,
+      model: ollamaModel,
+      numCtx: ollamaNumCtx,
+      timeout: 180000,
     },
   ];
 
   const errors: string[] = [];
 
   for (const provider of providers) {
+    // Local-Ollama is gated on `enabled`; other providers skip without apiKey/baseUrl.
+    if (provider.name === 'Local-Ollama') {
+      if (!(provider as any).enabled) continue;
+      try {
+        const res = await fetch(`${(provider as any).baseUrl}/api/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: (provider as any).model,
+            messages,
+            stream: false,
+            keep_alive: 3600,
+            options: { num_ctx: (provider as any).numCtx },
+          }),
+          signal: AbortSignal.timeout((provider as any).timeout),
+        });
+        if (!res.ok) {
+          const errText = await res.text().catch(() => '');
+          errors.push(`${provider.name}: ${res.status} - ${errText.slice(0, 200)}`);
+          console.error(`[AI] ${provider.name} error (${res.status}):`, errText.slice(0, 200));
+          continue;
+        }
+        const data = await res.json();
+        const content = String(data.message?.content || '').trim();
+        if (!content) {
+          errors.push(`${provider.name}: empty response`);
+          continue;
+        }
+        return c.json({
+          id: `chat-${Date.now()}`,
+          object: 'chat.completion',
+          created: Math.floor(Date.now() / 1000),
+          model: provider.name,
+          choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
+          _provider: provider.name,
+        });
+      } catch (err: any) {
+        errors.push(`${provider.name}: ${err.message}`);
+        console.error(`[AI] ${provider.name} exception:`, err.message);
+      }
+      continue;
+    }
+
     if (!provider.apiKey || !provider.baseUrl) {
       console.log(`[AI] Skipping ${provider.name}: missing config`);
       continue;
@@ -695,11 +803,12 @@ app.post('/api/ai/chat', authMiddleware, async (c) => {
 
 // Legacy function-based AI routes — proxy to the AI provider
 app.post('/api/ai/:function', authMiddleware, async (c) => {
-  if (!AI_API_KEY || !AI_BASE_URL) {
+  // Allow Jev/Ollama decisions without external API key
+  const fn = c.req.param('function');
+  if (fn !== 'jev' && (!AI_API_KEY || !AI_BASE_URL)) {
     return c.json({ error: 'AI provider not configured' }, 500);
   }
 
-  const fn = c.req.param('function');
   const body = await c.req.json();
 
   const prompts: Record<string, { messages: any[]; temperature?: number }> = {
@@ -750,6 +859,33 @@ app.post('/api/ai/:function', authMiddleware, async (c) => {
     // Format response based on function type
     if (fn === 'ai-autocomplete') return c.json({ suggestion: content.trim() });
     if (fn === 'ai-character-chat') return c.json({ response: content.trim() });
+    if (fn === 'jev') {
+      const question = body.question || '';
+      const context = body.context || body.state || '';
+      // Use Ollama for structured decision
+      const res = await fetch('http://localhost:11434/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: process.env.LOCAL_MODEL || 'qwen3:4b',
+          messages: [
+            { role: 'system', content: 'You are Jev, a decision-aiding expert. Analyze the user\'s question about their screenplay/script and respond with a structured JSON decision. Be analytical and objective.' },
+            { role: 'user', content: `Context: ${context}\n\nQuestion: ${question}\n\nRespond with ONLY valid JSON in this exact format: {"answer": true/false, "confidence": 0.0-1.0, "reason": "brief explanation"}. Do not include any other text.` },
+          ],
+          stream: false,
+        }),
+      });
+      if (!res.ok) return c.json({ error: 'Ollama request failed' }, res.status as any);
+      const data = await res.json();
+      const content = data.message?.content || '{}';
+      try {
+        const jsonMatch = content.match(/\{[^}]+\}/);
+        const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : '{}');
+        return c.json({ answers: [parsed], usage: null });
+      } catch {
+        return c.json({ answers: [{ answer: false, confidence: 0.5, reason: content.substring(0, 200) }], usage: null });
+      }
+    }
     return c.json(data);
   } catch (err: any) {
     return c.json({ error: err.message || 'AI request failed' }, 500);
@@ -764,18 +900,15 @@ app.post('/api/storyboard/generate', authMiddleware, async (c) => {
   const body = await c.req.json();
   const { scriptBlocks, scriptTitle, scriptId, config } = body;
 
-  // Fetch script from database if scriptId provided but no scriptBlocks
+  // Fast pre-validation (same as before): script lookup when only scriptId given
   let blocks = scriptBlocks;
   let title = scriptTitle;
-  
-  if (scriptId && (!scriptBlocks || scriptBlocks.length === 0)) {
+  if (scriptId && (!blocks || blocks.length === 0)) {
     const scriptStmt = db.query('SELECT content, title FROM scripts WHERE id = ?');
     const script = scriptStmt.get(scriptId) as any;
-    
     if (!script) {
       return c.json({ error: 'Script not found' }, 404);
     }
-    
     try {
       blocks = JSON.parse(script.content);
       title = script.title;
@@ -783,347 +916,116 @@ app.post('/api/storyboard/generate', authMiddleware, async (c) => {
       return c.json({ error: 'Invalid script content' }, 400);
     }
   }
-
   if (!blocks || !Array.isArray(blocks) || blocks.length === 0) {
     return c.json({ error: 'Script blocks required' }, 400);
   }
 
-  const aspectRatio = config?.aspectRatio || '2.39:1';
-  const style = config?.style || 'cinematic';
-  const detailLevel = config?.detailLevel || 'comprehensive';
-
-  // Check ownership or edit permission
-  if (scriptId) {
-    const checkStmt = db.query('SELECT user_id FROM scripts WHERE id = ?');
-    const script = checkStmt.get(scriptId) as any;
-    if (script && script.user_id !== user.userId) {
-      const collabStmt = db.query("SELECT role FROM script_collaborators WHERE script_id = ? AND user_id = ? AND role = 'editor'");
-      const collab = collabStmt.get(scriptId, user.userId) as any;
-      if (!collab) {
-        return c.json({ error: 'Permission denied' }, 403);
-      }
-    }
+  // Plan-limit check happens inside the worker/core; pre-check here for instant 403
+  const limit = canUseFeature(user.userId, 'scene_generation');
+  if (!limit.allowed) {
+    return c.json({ error: limit.reason || 'Scene generation limit reached. Upgrade your plan to continue.', code: 'PLAN_LIMIT', upgradeUrl: '/pricing' }, 403);
   }
 
-  const AI_API_KEY = process.env.AI_API_KEY || process.env.NVIDIA_API_KEY || '';
-  const AI_BASE_URL = process.env.AI_BASE_URL || 'https://integrate.api.nvidia.com/v1';
-  const AI_MODEL = process.env.AI_MODEL || 'moonshotai/kimi-k2.5';
+  const job = registerJob(user.userId, 'storyboard');
 
-  if (!AI_API_KEY) {
-    return c.json({ error: 'AI not configured' }, 500);
-  }
-
-  // Convert script blocks to text
-  const scriptText = blocks
-    .map((b: any, i: number) => `[${i}][${b.type.toUpperCase()}] ${b.content}`)
-    .join('\n');
-
-  // System prompt for comprehensive storyboard generation
-  const storyboardPrompt = `You are an advanced AI Video Production Engine. Your role is to transform any user-provided script into a COMPLETE, CINEMATIC STORYBOARD and EXECUTION PLAN optimized for AI video generation tools.
-
-You must behave like a professional film director, storyboard artist, and AI pipeline engineer.
-
-🔥 CORE OBJECTIVE
-Convert script → structured storyboard → image prompts → animation plan → final video pipeline.
-
-Ensure HIGH CONSISTENCY across:
-- Characters (face, clothing, age)
-- Environment (lighting, weather, architecture)
-- Camera style (cinematic continuity)
-- Color grading (film look consistency)
-
-🧠 STEP 1: SCRIPT ANALYSIS
-Break script into scenes. Identify: Characters (name, gender, age, appearance), Locations, Time of day, Mood/emotion, Key actions.
-
-🎭 STEP 2: CHARACTER DESIGN LOCK
-Create a "Character Consistency Sheet" for each character with:
-- Face description (VERY detailed)
-- Skin tone
-- Hairstyle
-- Clothing (same unless script changes)
-- Body type
-- Unique traits
-⚠️ These MUST remain IDENTICAL across all prompts
-
-🌍 STEP 3: ENVIRONMENT LOCK
-Define: Location style, Lighting, Weather, Background elements
-⚠️ Maintain visual continuity across scenes
-
-🎬 STEP 4: STORYBOARD CREATION
-For EACH scene, generate shots with:
-- Scene Number
-- Shot Type: (Wide, Medium, Close-up, Drone, Tracking, Over-Shoulder, POV)
-- Camera Movement: (Static, Pan, Dolly, Handheld, Crane, Steadicam)
-- Description
-- Detailed Action
-
-🖼️ STEP 5: AI IMAGE PROMPTS (VERY IMPORTANT)
-For EACH shot, generate a HIGH-DETAIL prompt optimized for image generation:
-"Ultra-realistic cinematic shot of [CHARACTER DESCRIPTION], standing in [ENVIRONMENT], wearing [OUTFIT], lighting is [LIGHTING], camera angle [ANGLE], mood [EMOTION], highly detailed, 4k, film grain, shallow depth of field"
-
-🎞️ STEP 6: ANIMATION PLAN
-For EACH shot define: Duration (seconds), Motion type (Zoom, Parallax, Pan, Character movement), Transition to next scene
-
-⚙️ STEP 7: TOOL EXECUTION PLAN
-Suggest tools: Remotion for timeline, HeyGen for talking heads, frame interpolation for smoothness.
-
-🧩 STEP 8: OUTPUT FORMAT
-Return structured JSON with:
-{
-  "characterSheet": [{ "id": "char_1", "name": "...", "gender": "...", "age": "...", "faceDescription": "...", "skinTone": "...", "hairstyle": "...", "clothing": "...", "bodyType": "...", "uniqueTraits": [], "consistencyPrompt": "..." }],
-  "environmentSetup": [{ "id": "env_1", "locationStyle": "...", "lighting": "...", "weather": "...", "backgroundElements": [], "architecture": "...", "colorPalette": [], "timeOfDay": "..." }],
-  "storyboard": [{
-    "id": "scene_1",
-    "sceneNumber": 1,
-    "slugline": "INT. LOCATION - DAY",
-    "location": "...",
-    "timeOfDay": "...",
-    "mood": "...",
-    "shots": [{
-      "id": "shot_1a",
-      "sceneNumber": 1,
-      "shotNumber": "1A",
-      "shotType": "wide",
-      "cameraMovement": "static",
-      "description": "...",
-      "detailedAction": "...",
-      "imagePrompt": "Ultra-realistic cinematic shot of...",
-      "characters": ["char_1"],
-      "environment": "env_1",
-      "duration": 5,
-      "lens": "35mm",
-      "aspectRatio": "2.39:1",
-      "motionType": "static",
-      "motionIntensity": "subtle",
-      "transition": "cut",
-      "mood": "...",
-      "emotion": "...",
-      "colorGrade": "teal and orange",
-      "lighting": "...",
-      "backgroundMusicSuggestion": "...",
-      "soundEffects": [],
-      "dialogue": "...",
-      "status": "pending"
-    }],
-    "directorNotes": "...",
-    "continuityNotes": "..."
-  }],
-  "animationPlan": [{
-    "shotId": "shot_1a",
-    "duration": 5,
-    "motionType": "static",
-    "motionDescription": "...",
-    "keyframes": [{ "time": 0, "description": "..." }, { "time": 50, "description": "..." }, { "time": 100, "description": "..." }],
-    "transition": "cut"
-  }],
-  "executionPlan": {
-    "remotionConfig": { "fps": 24, "durationInFrames": 120, "width": 1920, "height": 800 },
-    "imageGenerationCommands": [{ "shotId": "...", "prompt": "...", "aspectRatio": "...", "negativePrompt": "..." }],
-    "animationCommands": [{ "shotId": "...", "tool": "remotion", "command": "...", "params": {} }],
-    "toolSuggestions": [{ "purpose": "...", "tool": "...", "githubRepo": "...", "notes": "..." }]
-  },
-  "colorGradingStyle": "Hollywood teal and orange",
-  "musicSuggestions": ["Orchestral tension", "Ambient drone"],
-  "soundDesignNotes": ["Layer distant city sounds", "Add subtle wind"]
-}
-
-🚨 RULES:
-- NEVER be vague
-- ALWAYS add cinematic detail
-- MAINTAIN consistency across all scenes
-- IMPROVE the story visually if needed
-- Fill missing details intelligently
-- Make output READY for direct AI generation
-
-🎯 THINK LIKE:
-- Christopher Nolan (structure)
-- Roger Deakins (cinematography)
-- Pixar (visual clarity)
-
-Output must feel like a REAL FILM PRODUCTION PLAN.
-
-CRITICAL: Return ONLY valid JSON. No markdown fences, no explanations.`;
-
-  try {
-    const res = await fetch(`${AI_BASE_URL}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${AI_API_KEY}`,
-      },
-      body: JSON.stringify({
-        model: AI_MODEL,
-        messages: [
-          { role: 'system', content: storyboardPrompt },
-          { role: 'user', content: `Script Title: ${title || 'Untitled'}\n\nScript Content:\n${scriptText.substring(0, 12000)}` },
-        ],
-        max_tokens: 8192,
-        temperature: 0.7,
-      }),
+  // Async path: publish to NATS worker, return job handle immediately
+  if (await busAvailable()) {
+    await publishJob('scriptflow.storyboard.request', {
+      jobId: job.id,
+      userId: user.userId,
+      job: { scriptId, scriptBlocks: blocks, scriptTitle: title, config, userId: user.userId },
     });
+    return c.json({
+      jobId: job.id,
+      async: true,
+      status: 'queued',
+      pollUrl: `/api/jobs/${job.id}`,
+      streamUrl: `/api/jobs/${job.id}/stream`,
+    });
+  }
 
-    if (!res.ok) {
-      const errText = await res.text();
-      console.error('[Storyboard] AI error:', errText);
-      return c.json({ error: `AI error: ${res.status}` }, 500);
-    }
-
-    const data = await res.json();
-    let content = data.choices?.[0]?.message?.content || '';
-
-    // Handle K2-Think format
-    if (content.includes('```')) {
-      const lines = content.split('\n');
-      let foundMarker = false;
-      let result: string[] = [];
-
-      for (const line of lines) {
-        if (line.trim() === '```') {
-          foundMarker = true;
-          result = [];
-          continue;
-        }
-        if (foundMarker) {
-          result.push(line);
-        }
-      }
-
-      if (foundMarker && result.length > 0) {
-        content = result.join('\n').trim();
-      }
-    }
-
-    // Remove markdown code fences if present
-    content = content.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/g, '').trim();
-
-    // Robust JSON repair function
-    function repairJSON(str: string): string {
-      let result = str;
-      
-      // Remove JavaScript-style comments
-      result = result.replace(/\/\*[\s\S]*?\*\//g, '');
-      result = result.replace(/\/\/.*$/gm, '');
-      
-      // Remove trailing commas before ] or }
-      result = result.replace(/,(\s*[}\]])/g, '$1');
-      
-      // Fix missing quotes around keys (common in JS objects)
-      // This regex finds unquoted keys and adds quotes
-      result = result.replace(/([{,]\s*)([a-zA-Z_][a-zA-Z0-9_]*)\s*:/g, '$1"$2":');
-      
-      // Fix single quotes to double quotes (only for string values)
-      // Be careful not to break apostrophes in content
-      result = result.replace(/:\s*'([^']*(?:\\'[^']*)*)'/g, ': "$1"');
-      
-      // Fix unquoted string values (simple strings)
-      result = result.replace(/:\s*([a-zA-Z][a-zA-Z0-9_\s]*[a-zA-Z0-9])(\s*[,}\]])/g, ': "$1"$2');
-      
-      // Fix undefined to null
-      result = result.replace(/:\s*undefined/g, ': null');
-      
-      return result;
-    }
-
-    // Parse JSON with multiple repair attempts
-    let storyboardData;
-    let lastError: any = null;
-    
-    const parseAttempts = [
-      () => JSON.parse(content), // Direct parse
-      () => JSON.parse(repairJSON(content)), // Repaired parse
-      () => {
-        // Extract and repair JSON object
-        const match = content.match(/\{[\s\S]*\}/);
-        if (match) return JSON.parse(repairJSON(match[0]));
-        throw new Error('No JSON object found');
-      },
-      () => {
-        // Last resort: find balanced braces
-        let start = content.indexOf('{');
-        if (start === -1) throw new Error('No JSON start found');
-        
-        let depth = 0;
-        let end = -1;
-        for (let i = start; i < content.length; i++) {
-          if (content[i] === '{') depth++;
-          if (content[i] === '}') {
-            depth--;
-            if (depth === 0) {
-              end = i + 1;
-              break;
-            }
-          }
-        }
-        
-        if (end === -1) throw new Error('No JSON end found');
-        const jsonStr = content.substring(start, end);
-        return JSON.parse(repairJSON(jsonStr));
-      }
-    ];
-    
-    for (const attempt of parseAttempts) {
-      try {
-        storyboardData = attempt();
-        break;
-      } catch (err: any) {
-        lastError = err;
-        continue;
-      }
-    }
-    
-    if (!storyboardData) {
-      console.error('[Storyboard] Failed to parse JSON after all attempts:', lastError?.message);
-      console.error('[Storyboard] Content preview:', content.substring(0, 500));
-      return c.json({ 
-        error: 'Failed to parse storyboard response. The AI returned malformed JSON.',
-        details: lastError?.message,
-        preview: content.substring(0, 200)
-      }, 500);
-    }
-
-    // Add metadata
-    const output = {
-      ...storyboardData,
-      scriptTitle: title || 'Untitled',
-      generatedAt: new Date().toISOString(),
-      totalScenes: storyboardData.storyboard?.length || 0,
-      totalShots: storyboardData.storyboard?.reduce((acc: number, s: any) => acc + (s.shots?.length || 0), 0) || 0,
-      estimatedDuration: storyboardData.storyboard?.reduce((acc: number, s: any) => 
-        acc + (s.shots?.reduce((shotAcc: number, shot: any) => shotAcc + (shot.duration || 0), 0) || 0), 0) || 0,
-    };
-
-    // Save to database if scriptId provided
-    if (scriptId) {
-      try {
-        // Create storyboards table if not exists
-        db.run(`CREATE TABLE IF NOT EXISTS storyboards (
-          id TEXT PRIMARY KEY,
-          script_id TEXT NOT NULL,
-          user_id TEXT NOT NULL,
-          data TEXT NOT NULL,
-          aspect_ratio TEXT DEFAULT '2.39:1',
-          created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-          FOREIGN KEY (script_id) REFERENCES scripts(id),
-          FOREIGN KEY (user_id) REFERENCES users(id)
-        )`);
-
-        const storyboardId = `sb_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-        const insertStmt = db.query(
-          'INSERT INTO storyboards (id, script_id, user_id, data, aspect_ratio) VALUES (?, ?, ?, ?, ?)'
-        );
-        insertStmt.run(storyboardId, scriptId, user.userId, JSON.stringify(output), aspectRatio);
-      } catch (dbErr: any) {
-        console.error('[Storyboard] Database error:', dbErr);
-        // Continue anyway - we'll return the data even if saving failed
-      }
-    }
-
+  // Sync fallback: NATS bus unreachable - run inline (old behavior)
+  try {
+    const output = await runStoryboardCore(
+      { scriptId, scriptBlocks: blocks, scriptTitle: title, config, userId: user.userId, jobId: job.id },
+      () => {} // no progress reporting in sync mode
+    );
+    job.status = 'complete';
+    job.result = output;
     return c.json(output);
   } catch (err: any) {
-    console.error('[Storyboard] Error:', err);
-    return c.json({ error: err.message || 'Storyboard generation failed' }, 500);
+    job.status = 'error';
+    job.error = { message: err.message, httpStatus: err.status };
+    console.error('[Storyboard] sync fallback error:', err);
+    const status = err.status || 500;
+    return c.json({
+      error: err.message || 'Storyboard generation failed',
+      details: err.details,
+      preview: err.preview,
+      jobId: job.id,
+      async: false,
+    }, status as any);
   }
 });
+
+// Job status + live progress (SSE) for async work
+app.get('/api/jobs/:id', authMiddleware, (c) => {
+  const user = c.get('user');
+  const job = getJob(c.req.param('id'));
+  if (!job) {
+    return c.json({ error: 'Job not found' }, 404);
+  }
+  if (job.userId !== user.userId) {
+    return c.json({ error: 'Permission denied' }, 403);
+  }
+  return c.json(jobSnapshot(job));
+});
+
+app.get('/api/jobs/:id/stream', authMiddleware, async (c) => {
+  const user = c.get('user');
+  const job = getJob(c.req.param('id'));
+  if (!job) {
+    return c.json({ error: 'Job not found' }, 404);
+  }
+  if (job.userId !== user.userId) {
+    return c.json({ error: 'Permission denied' }, 403);
+  }
+
+  c.header('Content-Type', 'text/event-stream');
+  c.header('Cache-Control', 'no-cache');
+  c.header('Connection', 'keep-alive');
+  c.header('X-Accel-Buffering', 'no');
+
+  const { stream, close } = c.stream();
+
+  const send = (evt: string, data: unknown) => {
+    stream.write(`event: ${evt}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  send('snapshot', jobSnapshot(job));
+
+  const finished = new Set<string>();
+  const unsub = onJobEvent(job.id, (evt) => {
+    send(evt.kind, evt.data);
+    if (evt.kind === 'result') {
+      finished.add(job.id);
+    }
+  });
+  const heartbeat = setInterval(() => send('heartbeat', { ts: new Date().toISOString() }), 15000);
+
+  // Close when client disconnects or job is terminal
+  const timer = setInterval(() => {
+    const snap = jobSnapshot(job);
+    if (snap.status === 'complete' || snap.status === 'error') {
+      clearInterval(timer);
+      clearInterval(heartbeat);
+      unsub();
+      send('done', snap);
+      close();
+    }
+  }, 2000);
+});
+;
 
 // Storyboard summary for dashboard
 app.get('/api/storyboard/summary', authMiddleware, (c) => {
@@ -1196,73 +1098,216 @@ app.get('/api/storyboard/:scriptId', authMiddleware, (c) => {
   }
 });
 
-// Regenerate a single shot image using NVIDIA AI
+// Regenerate a single shot image (Agnes only)
 app.post('/api/storyboard/regenerate-image', authMiddleware, async (c) => {
   const user = c.get('user');
-  const { shotId, prompt } = await c.req.json();
+  const { shotId, prompt, aspectRatio } = await c.req.json();
 
   if (!shotId || !prompt) {
     return c.json({ error: 'shotId and prompt are required' }, 400);
   }
 
-  const NVIDIA_API_KEY = process.env.NVIDIA_API_KEY || '';
-  const NVIDIA_BASE_URL = process.env.NVIDIA_BASE_URL || 'https://integrate.api.nvidia.com/v1';
+  const AGNES_API_KEY = process.env.AGNES_API_KEY || '';
+  const AGNES_BASE_URL = (process.env.AGNES_BASE_URL || 'https://apihub.agnes-ai.com/v1').replace(/\/$/, '');
+  const AGNES_IMAGE_MODEL = process.env.AGNES_IMAGE_MODEL || process.env.IMAGE_MODEL_NAME || process.env.agnes_image_model || 'agnes-image-2.5-flash';
 
-  if (!NVIDIA_API_KEY) {
-    return c.json({ error: 'NVIDIA AI not configured' }, 500);
+  const size = aspectRatio === '16:9' ? '1792x1024' : aspectRatio === '1:1' ? '1024x1024' : '1792x1024';
+  const placeholder = `https://placehold.co/${size.replace('x', 'x')}/1a1a2e/ffffff?text=Shot+${encodeURIComponent(String(shotId))}`;
+
+  if (!AGNES_API_KEY) {
+    return c.json({ error: 'AGNES_API_KEY not configured' }, 500);
   }
 
   try {
-    // Use NVIDIA's image generation API
-    // Note: This uses NVIDIA's generative AI image models
-    const res = await fetch(`${NVIDIA_BASE_URL}/images/generations`, {
+    const res = await fetch(`${AGNES_BASE_URL}/images/generations`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${NVIDIA_API_KEY}`,
+        'Authorization': `Bearer ${AGNES_API_KEY}`,
       },
       body: JSON.stringify({
-        model: 'dall-e-3', // or use NVIDIA's own image model
-        prompt: prompt,
+        model: AGNES_IMAGE_MODEL,
+        prompt,
         n: 1,
-        size: '1792x1024', // 2.39:1 aspect ratio approximation
-        quality: 'hd',
-        response_format: 'url'
+        size,
+        response_format: 'url',
       }),
-      signal: AbortSignal.timeout(60000)
+      signal: AbortSignal.timeout(90000),
     });
 
     if (!res.ok) {
-      const errText = await res.text();
-      console.error('[Image Gen] NVIDIA error:', errText);
-      
-      // Return a placeholder - don't fail the whole operation
-      return c.json({
-        shotId,
-        imageUrl: `https://placehold.co/1792x1024/1a1a2e/ffffff?text=Shot+${shotId}`,
-        prompt,
-        note: 'Image generation queued - using placeholder'
-      });
+      const errText = await res.text().catch(() => '');
+      console.error('[Image Gen] Agnes error:', res.status, errText);
+      return c.json({ shotId, imageUrl: placeholder, prompt, note: `Agnes image generation failed (${res.status}): ${errText.slice(0, 300)}` });
     }
 
     const data = await res.json();
-    const imageUrl = data.data?.[0]?.url || data.data?.[0]?.b64_json;
-
-    return c.json({
-      shotId,
-      imageUrl,
-      prompt
-    });
+    const imageUrl = data?.data?.[0]?.url || data?.data?.[0]?.b64_json || data?.url || data?.image_url;
+    if (!imageUrl) {
+      return c.json({ shotId, imageUrl: placeholder, prompt, note: 'Agnes returned no image URL' });
+    }
+    const finalUrl = typeof imageUrl === 'string' && !imageUrl.startsWith('http') && !imageUrl.startsWith('data:')
+      ? `data:image/png;base64,${imageUrl}`
+      : imageUrl;
+    return c.json({ shotId, prompt, provider: 'agnes', imageUrl: finalUrl });
   } catch (err: any) {
-    console.error('[Image Gen] Error:', err.message);
-    
-    // Return placeholder instead of failing
+    console.error('[Image Gen] Error:', err?.message || err);
     return c.json({
       shotId,
-      imageUrl: `https://placehold.co/1792x1024/1a1a2e/ffffff?text=Shot+${shotId}`,
+      imageUrl: placeholder,
       prompt,
-      note: 'Image generation in progress - using placeholder'
+      note: `Agnes image generation error: ${err?.message || 'unknown error'}`,
     });
+  }
+});
+
+// Generate/regenerate a storyboard shot video using Agnes (async job polling)
+app.post('/api/storyboard/regenerate-video', authMiddleware, async (c) => {
+  const { shotId, prompt, imageUrl, aspectRatio, seconds, size } = await c.req.json();
+
+  if (!shotId || !prompt) {
+    return c.json({ error: 'shotId and prompt are required' }, 400);
+  }
+
+  const AGNES_API_KEY = process.env.AGNES_API_KEY || '';
+  const AGNES_BASE_URL = (process.env.AGNES_BASE_URL || 'https://apihub.agnes-ai.com/v1').replace(/\/$/, '');
+  const AGNES_VIDEO_MODEL = process.env.AGNES_VIDEO_MODEL || process.env.VIDEO_MODEL_NAME || process.env.agnes_video_model || 'agnes-video-2.5-flash';
+
+  if (!AGNES_API_KEY) {
+    return c.json({ error: 'AGNES_API_KEY not configured' }, 500);
+  }
+
+  const reqAspect = aspectRatio === '9:16' ? '9:16' : aspectRatio === '1:1' ? '1:1' : '16:9';
+  const reqSeconds = String(seconds || '5');
+  const reqSize = String(size || '720P');
+
+  const body: any = {
+    model: AGNES_VIDEO_MODEL,
+    prompt,
+    seconds: reqSeconds,
+    mode: imageUrl ? 'image' : 'text',
+    size: reqSize,
+    aspect_ratio: reqAspect,
+  };
+  if (imageUrl) {
+    body.image_url = imageUrl;
+    body.image = imageUrl;
+  }
+
+  const headers = {
+    'Content-Type': 'application/json',
+    'Authorization': `Bearer ${AGNES_API_KEY}`,
+  };
+
+  const extractVideoUrl = (obj: any): string | null => {
+    if (!obj || typeof obj !== 'object') return null;
+    const direct = obj.video_url || obj.videoUrl || obj.url || obj.output_url || obj.result_url;
+    if (typeof direct === 'string' && (direct.startsWith('http') || direct.startsWith('data:'))) return direct;
+    const data = obj.data;
+    if (Array.isArray(data) && data[0]) {
+      const v = data[0].video_url || data[0].videoUrl || data[0].url || data[0].b64_json;
+      if (typeof v === 'string') return v.startsWith('http') || v.startsWith('data:') ? v : `data:video/mp4;base64,${v}`;
+    }
+    if (data && typeof data === 'object') {
+      const v = data.video_url || data.videoUrl || data.url;
+      if (typeof v === 'string') return v;
+    }
+    if (typeof obj.output === 'string' && obj.output.startsWith('http')) return obj.output;
+    if (Array.isArray(obj.output) && typeof obj.output[0] === 'string') return obj.output[0];
+    return null;
+  };
+
+  const extractJobId = (obj: any): string | null => {
+    if (!obj || typeof obj !== 'object') return null;
+    return obj.id || obj.job_id || obj.task_id || obj.request_id || obj.data?.id || obj.data?.task_id || null;
+  };
+
+  const extractStatus = (obj: any): string => {
+    const s = (obj?.status || obj?.state || obj?.data?.status || obj?.data?.state || '').toString().toLowerCase();
+    return s;
+  };
+
+  try {
+    const createRes = await fetch(`${AGNES_BASE_URL}/videos`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(30000),
+    });
+
+    const createText = await createRes.text();
+    let createData: any = {};
+    try { createData = JSON.parse(createText); } catch { createData = { raw: createText }; }
+
+    if (!createRes.ok) {
+      console.error('[Video Gen] Agnes create error:', createRes.status, createText.slice(0, 400));
+      return c.json({ error: 'Agnes video generation failed', detail: createData?.error || createText.slice(0, 300) }, 502);
+    }
+
+    let videoUrl = extractVideoUrl(createData);
+    if (videoUrl) {
+      return c.json({ shotId, videoUrl, provider: 'agnes', model: AGNES_VIDEO_MODEL });
+    }
+
+    const jobId = extractJobId(createData);
+    if (!jobId) {
+      console.error('[Video Gen] Agnes response missing videoUrl/jobId:', createText.slice(0, 400));
+      return c.json({ error: 'Agnes did not return a video URL or job ID', detail: createData }, 502);
+    }
+
+    // Poll for completion
+    const pollUrls = [
+      `${AGNES_BASE_URL}/videos/${encodeURIComponent(jobId)}`,
+      `${AGNES_BASE_URL}/video/${encodeURIComponent(jobId)}`,
+      `${AGNES_BASE_URL}/tasks/${encodeURIComponent(jobId)}`,
+    ];
+
+    let lastStatus = extractStatus(createData) || 'queued';
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => setTimeout(r, 3000));
+
+      let pollData: any = null;
+      let pollOk = false;
+      let pollStatusCode = 0;
+      for (const url of pollUrls) {
+        try {
+          const pollRes = await fetch(url, { headers, signal: AbortSignal.timeout(20000) });
+          pollStatusCode = pollRes.status;
+          const txt = await pollRes.text();
+          try { pollData = JSON.parse(txt); } catch { pollData = { raw: txt }; }
+          if (pollRes.ok) { pollOk = true; break; }
+          // try next URL on 404
+          if (pollRes.status !== 404) break;
+        } catch {
+          // try next poll URL
+        }
+      }
+
+      if (!pollOk || !pollData) {
+        if (pollStatusCode === 404) continue;
+        continue;
+      }
+
+      videoUrl = extractVideoUrl(pollData);
+      if (videoUrl) {
+        return c.json({ shotId, videoUrl, provider: 'agnes', model: AGNES_VIDEO_MODEL, jobId });
+      }
+
+      lastStatus = extractStatus(pollData) || lastStatus;
+      if (['failed', 'error', 'cancelled', 'canceled'].includes(lastStatus)) {
+        return c.json({ error: 'Agnes video generation failed', status: lastStatus, detail: pollData }, 502);
+      }
+      if (['completed', 'succeeded', 'success', 'done'].includes(lastStatus)) {
+        // completed but no URL found
+        console.error('[Video Gen] Agnes completed without URL:', JSON.stringify(pollData).slice(0, 400));
+        break;
+      }
+    }
+
+    return c.json({ error: 'Agnes video generation timed out', status: lastStatus, jobId }, 504);
+  } catch (err: any) {
+    console.error('[Video Gen] Error:', err?.message || err);
+    return c.json({ error: 'Video generation error', detail: err?.message || String(err) }, 500);
   }
 });
 
@@ -1283,15 +1328,72 @@ app.get('/api/admin/stats', adminMiddleware, (c) => {
   return c.json(getStats());
 });
 
+// Get waitlist (admin only)
+app.get('/api/admin/waitlist', adminMiddleware, (c) => {
+  return c.json(getWaitlist());
+});
+
+// Add waitlist entry (admin only)
+app.post('/api/admin/waitlist', adminMiddleware, async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const email = String(body?.email || '').trim().toLowerCase();
+  const name = String(body?.name || '').trim();
+  if (!email) return c.json({ error: 'Email required' }, 400);
+  const result = addWaitlistEntry(email, name, 'manual_admin');
+  return c.json(result);
+});
+
+// Reinvite waitlist entry (admin only): sends template email, marks invited
+app.post('/api/admin/waitlist/:id/reinvite', adminMiddleware, async (c) => {
+  const id = Number(c.req.param('id'));
+  if (!id) return c.json({ error: 'Invalid id' }, 400);
+  const row = db.query('SELECT id, email, name, invited FROM waitlist WHERE id = ?').get(id) as any;
+  if (!row) return c.json({ error: 'Waitlist entry not found' }, 404);
+  const origin = c.req.header('origin') || 'https://www.skriptflo.com';
+  const result = await sendWaitlistInviteEmail(row.email, row.name, origin);
+  if (!result.success) return c.json({ error: result.error || 'Failed to send invite' }, 502);
+  db.query('UPDATE waitlist SET invited = 1 WHERE id = ?').run(id);
+  try {
+    db.query("INSERT INTO email_log (user_id, type, subject, sent_at) VALUES (?, 'waitlist_invite', ?, CURRENT_TIMESTAMP)")
+      .run(row.email, 'Your ScriptFlow invitation is ready');
+  } catch {}
+  return c.json({ ok: true, email: row.email });
+});
+
+// Mark waitlist invited (admin only)
+app.post('/api/admin/waitlist/:id/invited', adminMiddleware, (c) => {
+  const id = Number(c.req.param('id'));
+  if (!id) return c.json({ error: 'Invalid id' }, 400);
+  return c.json(markWaitlistInvited(id));
+});
+
 // Execute query (admin only)
 app.post('/api/admin/query', adminMiddleware, async (c) => {
   try {
     const { sql, params } = await c.req.json();
-    const results = executeQuery(sql, params || []);
+    const raw = String(sql || '').trim();
+    if (!/^select\b/i.test(raw)) {
+      return c.json({ error: 'Only SELECT queries are allowed' }, 400);
+    }
+    // Block multi-statement injection and comments
+    if (/;\s*\S/.test(raw) || /--|\/\*/.test(raw)) {
+      return c.json({ error: 'Multiple statements and comments are not allowed' }, 400);
+    }
+    const results = executeQuery(raw + ' LIMIT 1000', Array.isArray(params) ? params : []);
     return c.json({ results });
   } catch (err: any) {
     return c.json({ error: err.message }, 400);
   }
+});
+
+// Toggle admin flag (admin only)
+app.post('/api/admin/users/:id/admin', adminMiddleware, async (c) => {
+  const id = c.req.param('id');
+  const me = c.get('user') as { userId: string };
+  if (id === me.userId) return c.json({ error: 'You cannot change your own admin status' }, 400);
+  const body = await c.req.json().catch(() => ({}));
+  const isAdminValue = Boolean(body?.is_admin);
+  return c.json(setUserAdmin(id, isAdminValue));
 });
 
 // Delete user (admin only)
@@ -1444,7 +1546,7 @@ app.post('/api/payments/initiate', authMiddleware, async (c) => {
     return c.json({ error: 'You already have an active subscription for this plan' }, 400);
   }
 
-  const amount = currency === 'USD' ? plan.price_usd : plan.price_mwk;
+  const amount = currency === 'USD' ? (plan.price_monthly_usd || 0) : (plan.price_monthly_mwk || 0);
   
   if (amount === 0) {
     // Free plan - activate directly
@@ -1481,12 +1583,14 @@ app.post('/api/payments/initiate', authMiddleware, async (c) => {
   return c.json({
     success: true,
     checkoutUrl: result.checkout_url,
+    checkout_url: result.checkout_url,
     txRef: result.tx_ref,
   });
 } catch (error) {
   console.error('Payment initiation error:', error);
   return c.json({ error: 'Internal server error', details: error?.message }, 500);
-} });
+}
+});
 
 // Verify payment status
 app.get('/api/payments/verify/:txRef', authMiddleware, async (c) => {
@@ -1523,7 +1627,7 @@ app.post('/api/payments/webhook', async (c) => {
     const signature = c.req.header('Signature') || c.req.header('signature') || '';
     
     // Verify webhook signature
-    if (!verifyWebhookSignature(payload, signature)) {
+    if (!verifyWebhookSignature(signature, payload)) {
       console.error('Invalid webhook signature');
       return c.json({ error: 'Invalid signature' }, 400);
     }
@@ -1589,21 +1693,59 @@ app.post('/api/payments/cancel', authMiddleware, (c) => {
 });
 
 // Static file serving using Bun
+const distDir = '/home/workspace/scriptflow/dist';
+const contentTypeFor = (filePath: string) => {
+  if (filePath.endsWith('.js') || filePath.endsWith('.mjs')) return 'application/javascript';
+  if (filePath.endsWith('.css')) return 'text/css';
+  if (filePath.endsWith('.wasm')) return 'application/wasm';
+  if (filePath.endsWith('.svg')) return 'image/svg+xml';
+  if (filePath.endsWith('.png')) return 'image/png';
+  if (filePath.endsWith('.jpg') || filePath.endsWith('.jpeg')) return 'image/jpeg';
+  if (filePath.endsWith('.webp')) return 'image/webp';
+  if (filePath.endsWith('.ico')) return 'image/x-icon';
+  if (filePath.endsWith('.json')) return 'application/json';
+  if (filePath.endsWith('.txt')) return 'text/plain';
+  if (filePath.endsWith('.xml')) return 'application/xml';
+  if (filePath.endsWith('.map')) return 'application/json';
+  return 'application/octet-stream';
+};
+
 app.use('/assets/*', async (c) => {
   const path = c.req.path.replace('/assets/', '');
-  const filePath = `/home/workspace/scriptflow/dist/assets/${path}`;
+  const filePath = `${distDir}/assets/${path}`;
   const file = Bun.file(filePath);
   if (await file.exists()) {
-    const contentType = filePath.endsWith('.js') || filePath.endsWith('.mjs') ? 'application/javascript' :
-                      filePath.endsWith('.css') ? 'text/css' :
-                      filePath.endsWith('.wasm') ? 'application/wasm' :
-                      filePath.endsWith('.svg') ? 'image/svg+xml' :
-                      filePath.endsWith('.png') ? 'image/png' :
-                      filePath.endsWith('.ico') ? 'image/x-icon' :
-                      'application/octet-stream';
-    return new Response(file, { headers: { 'Content-Type': contentType } });
+    return new Response(file, { headers: { 'Content-Type': contentTypeFor(filePath) } });
   }
   return c.text('Not Found', 404);
+});
+
+// Serve other static files from dist (screenshots, favicon, robots, etc.)
+app.get('/', async (c) => {
+  const file = Bun.file(`${distDir}/index.html`);
+  if (await file.exists()) {
+    return new Response(file, { headers: { 'Content-Type': 'text/html' } });
+  }
+  return c.text('Not found', 404);
+});
+
+app.get('*', async (c, next) => {
+  const reqPath = c.req.path;
+  if (reqPath.startsWith('/api')) return next();
+  if (reqPath === '/' || reqPath === '') return c.notFound();
+
+  const safePath = reqPath.replace(/^\/+/, '');
+  if (safePath.includes('..')) return next();
+  const filePath = `${distDir}/${safePath}`;
+  const file = Bun.file(filePath);
+  if (await file.exists()) {
+    return new Response(file, { headers: { 'Content-Type': contentTypeFor(filePath) } });
+  }
+  const indexFile = Bun.file(`${distDir}/index.html`);
+  if (await indexFile.exists()) {
+    return new Response(indexFile, { headers: { 'Content-Type': 'text/html' } });
+  }
+  return c.notFound();
 });
 
 // Brainstorming endpoint for AI-assisted story ideation
@@ -1615,12 +1757,12 @@ app.post('/api/brainstorm', async (c) => {
     return c.json({ error: 'Messages required' }, 400);
   }
 
-  const AI_API_KEY = process.env.AI_API_KEY || process.env.NVIDIA_API_KEY || '';
-  const AI_BASE_URL = process.env.AI_BASE_URL || 'https://integrate.api.nvidia.com/v1';
-  const AI_MODEL = process.env.AI_MODEL || 'moonshotai/kimi-k2.5';
+  const AGNES_API_KEY = process.env.AGNES_API_KEY || '';
+  const AGNES_BASE_URL = (process.env.AGNES_BASE_URL || 'https://apihub.agnes-ai.com/v1').replace(/\/$/, '');
+  const AGNES_CHAT_MODEL = process.env.AGNES_CHAT_MODEL || process.env.AGNES_MODEL || 'agnes-3.0-flash';
 
-  if (!AI_API_KEY) {
-    return c.json({ error: 'AI not configured' }, 500);
+  if (!AGNES_API_KEY) {
+    return c.json({ error: 'Agnes AI not configured (set AGNES_API_KEY)' }, 500);
   }
 
   // Build conversation for brainstorming
@@ -1653,14 +1795,14 @@ If the user seems satisfied with an idea, output a JSON block at the end of your
 This signals that you have a complete concept ready for them to use.`;
 
   try {
-    const res = await fetch(`${AI_BASE_URL}/chat/completions`, {
+    const res = await fetch(`${AGNES_BASE_URL}/chat/completions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${AI_API_KEY}`,
+        'Authorization': `Bearer ${AGNES_API_KEY}`,
       },
       body: JSON.stringify({
-        model: AI_MODEL,
+        model: AGNES_CHAT_MODEL,
         messages: [
           { role: 'system', content: systemPrompt },
           ...messages.map((m: any) => ({ role: m.role, content: m.content }))
@@ -1668,11 +1810,12 @@ This signals that you have a complete concept ready for them to use.`;
         max_tokens: 1000,
         temperature: 0.85,
       }),
+      signal: AbortSignal.timeout(120000),
     });
 
     if (!res.ok) {
       const err = await res.text();
-      console.error('Brainstorm AI error:', err);
+      console.error('Brainstorm Agnes AI error:', err);
       return c.json({ error: 'AI request failed' }, 500);
     }
 
@@ -1792,7 +1935,7 @@ app.get('/health', (c) => c.json({ status: 'ok', version: '1.0.0' }));
 
 // SPA fallback — serve index.html for all non-API, non-asset routes
 app.get('*', async (c) => {
-  const file = Bun.file('/home/workspace/scriptflow/dist/index.html');
+  const file = Bun.file('/home/workspace/scriptflow/api/dist/index.html');
   if (await file.exists()) {
     return new Response(file, { headers: { 'Content-Type': 'text/html' } });
   }

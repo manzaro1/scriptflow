@@ -8,6 +8,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Progress } from "@/components/ui/progress";
 import { aiPrompt } from "@/utils/ai-client";
+import { extractJSONFromResponse } from "@/utils/json-extract";
 import { showError, showSuccess } from "@/utils/toast";
 
 interface ScriptBlock {
@@ -99,10 +100,10 @@ Be honest but constructive. Return ONLY valid JSON, no markdown fences.`,
       return;
     }
 
-    try {
-      const parsed = JSON.parse(text.trim());
-      setCoverage(parsed);
-    } catch {
+    const parsed = extractJSONFromResponse(text);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      setCoverage(parsed as CoverageData);
+    } else {
       showError("Failed to parse coverage report.");
     }
   };

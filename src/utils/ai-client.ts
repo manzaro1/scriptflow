@@ -57,16 +57,12 @@ export async function aiChat(options: AIRequestOptions): Promise<AIResponse> {
     switch (config.provider) {
       case 'server':
         return await callServer(options);
-      case 'k2think':
-        return await callK2Think(config.apiKey, config.model, options);
+      case 'k2horizon':
+        return await callK2Horizon(config.apiKey, config.model, options);
       case 'nvidia':
         return await callNVIDIA(config.apiKey, config.model, options);
       case 'gemini':
         return await callGemini(config.apiKey, config.model, options);
-      case 'openai':
-        return await callOpenAI(config.apiKey, config.model, options);
-      case 'anthropic':
-        return await callAnthropic(config.apiKey, config.model, options);
       case 'custom':
         return await callCustom(config.apiKey, config.baseUrl!, config.model, options);
       default:
@@ -111,23 +107,37 @@ export async function callEdgeFunction<T = any>(
 }
 
 /**
- * Extract final answer from K2-Think model output
- * Removes chain-of-thought reasoning and returns only the final response
+ * Extract final answer from reasoning-capable model output.
+ * Removes chain-of-thought/reasoning markers and returns the user-facing response.
  */
-export function extractK2ThinkFinalResponse(content: string): string {
+export function extractFinalResponse(content: string): string {
   if (!content) return '';
 
   let trimmed = content.trim();
 
-  // Pattern 0: K2-Think uses  tag to separate reasoning from final answer
-  // Format: (thinking)...(slash-think)final answer
-  // Also handle HTML-encoded version: &lt;/think&gt;
+  // Some providers return their answer wrapped in a single markdown fence.
+  const fence = trimmed.match(/^```(?:json)?\s*([\s\S]*?)```$/i);
+  if (fence) trimmed = fence[1].trim();
+
+  // If the model already returned valid JSON (e.g. coverage reports or the
+  // dialogue-polish array), return it untouched. The heuristics below would
+  // otherwise truncate any JSON longer than 500 characters and corrupt it.
+  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    try {
+      JSON.parse(trimmed);
+      return trimmed;
+    } catch {
+      // not valid JSON — fall through to the reasoning-stripping heuristics
+    }
+  }
+
+  // Reasoning models may emit a </think> marker before the final answer.
   const thinkPatterns = ['\x3C/think\x3E', '&lt;/think&gt;'];
   for (const pattern of thinkPatterns) {
     if (trimmed.includes(pattern)) {
       const parts = trimmed.split(pattern);
       if (parts.length > 1) {
-        const finalAnswer = parts[1].trim();
+        const finalAnswer = parts[parts.length - 1].trim();
         if (finalAnswer) {
           return finalAnswer;
         }
@@ -135,8 +145,7 @@ export function extractK2ThinkFinalResponse(content: string): string {
     }
   }
 
-  // Pattern 1: K2-Think uses ``` on its own line to separate reasoning from final answer
-  // Pattern: reasoning text\n```\nfinal answer
+  // Some outputs use a standalone ``` line to separate reasoning from the final answer.
   if (trimmed.includes('```')) {
     const lines = trimmed.split('\n');
     let foundMarker = false;
@@ -210,9 +219,15 @@ export function extractK2ThinkFinalResponse(content: string): string {
     }
   }
 
-  // Fallback: If still very long, truncate to last 500 chars
-  if (content.length > 500) {
-    const lastPart = content.substring(content.length - 500);
+  // Avoid truncating likely JSON/tool outputs; downstream extractors need the full payload.
+  const compact = trimmed.replace(/\s+/g, '');
+  if (compact.includes('{') || compact.includes('[')) {
+    return trimmed;
+  }
+
+  // Fallback: If still very long, truncate to last 500 chars (chatty prose only)
+  if (trimmed.length > 500) {
+    const lastPart = trimmed.substring(trimmed.length - 500);
     const firstNewline = lastPart.indexOf('\n\n');
     if (firstNewline > 0 && firstNewline < 100) {
       return lastPart.substring(firstNewline).trim();
@@ -220,7 +235,7 @@ export function extractK2ThinkFinalResponse(content: string): string {
     return lastPart.trim();
   }
 
-  return content.trim();
+  return trimmed;
 }
 
 /**
@@ -228,61 +243,94 @@ export function extractK2ThinkFinalResponse(content: string): string {
  */
 function extractJSONFromResponse(text: string): any {
   if (!text) return null;
-  
-  // First extract final response if it contains K2-Think markers
-  let cleaned = extractK2ThinkFinalResponse(text);
-  
-  // Remove markdown code fences
-  cleaned = cleaned
-    .replace(/```json\n?/gi, '')
-    .replace(/```\n?/g, '')
-    .trim();
-  
-  // Find JSON object or array boundaries
+
+  let cleaned = extractFinalResponse(text);
+
+  const tryParse = (raw: string): any => {
+    const candidate = raw.trim();
+    if (!candidate) return null;
+    try {
+      return JSON.parse(candidate);
+    } catch {
+      try {
+        return JSON.parse(candidate.replace(/,\s*([}\]])/g, '$1').replace(/[“”]/g, '"'));
+      } catch {
+        return null;
+      }
+    }
+  };
+
+  const direct = tryParse(cleaned);
+  if (direct !== null) return direct;
+
+  const fenced = cleaned.match(/```json\s*([\s\S]*?)```/i);
+  if (fenced?.[1]) {
+    const parsedFence = tryParse(fenced[1]);
+    if (parsedFence !== null) return parsedFence;
+  }
+
+  cleaned = cleaned.replace(/```json\n?/gi, '').replace(/```\n?/g, '').trim();
+  const unfencedDirect = tryParse(cleaned);
+  if (unfencedDirect !== null) return unfencedDirect;
+
   const objStart = cleaned.indexOf('{');
   const arrStart = cleaned.indexOf('[');
-  
   let start = -1;
   let end = -1;
-  
+
   if (objStart !== -1 && (arrStart === -1 || objStart < arrStart)) {
     start = objStart;
     let depth = 0;
+    let inString = false;
+    let escape = false;
     for (let i = start; i < cleaned.length; i++) {
-      if (cleaned[i] === '{') depth++;
-      if (cleaned[i] === '}') depth--;
-      if (depth === 0) {
-        end = i + 1;
-        break;
+      const ch = cleaned[i];
+      if (inString) {
+        if (escape) escape = false;
+        else if (ch === '\\') escape = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      if (ch === '{') depth++;
+      if (ch === '}') {
+        depth--;
+        if (depth === 0) { end = i + 1; break; }
       }
     }
   } else if (arrStart !== -1) {
     start = arrStart;
     let depth = 0;
+    let inString = false;
+    let escape = false;
     for (let i = start; i < cleaned.length; i++) {
-      if (cleaned[i] === '[') depth++;
-      if (cleaned[i] === ']') depth--;
-      if (depth === 0) {
-        end = i + 1;
-        break;
+      const ch = cleaned[i];
+      if (inString) {
+        if (escape) escape = false;
+        else if (ch === '\\') escape = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      if (ch === '[') depth++;
+      if (ch === ']') {
+        depth--;
+        if (depth === 0) { end = i + 1; break; }
       }
     }
   }
-  
+
   if (start !== -1 && end !== -1) {
-    const jsonStr = cleaned.substring(start, end);
-    try {
-      return JSON.parse(jsonStr);
-    } catch (e) {
-      console.error('JSON parse failed:', e);
-      return null;
-    }
+    const parsed = tryParse(cleaned.substring(start, end));
+    if (parsed !== null) return parsed;
   }
-  
+
   return null;
 }
 
 // --- Provider implementations ---
+
+export const extractK2ThinkFinalResponse = extractFinalResponse;
 
 async function callServer(opts: AIRequestOptions): Promise<AIResponse> {
   try {
@@ -297,7 +345,7 @@ async function callServer(opts: AIRequestOptions): Promise<AIResponse> {
       content = data.choices[0].message.reasoning;
     }
 
-    const text = extractK2ThinkFinalResponse(content);
+    const text = extractFinalResponse(content);
     return { text, error: null };
   } catch (err: any) {
     throw new AIError(err.message || 'Server AI error', 'UNKNOWN');
@@ -333,58 +381,6 @@ async function callGemini(apiKey: string, model: string, opts: AIRequestOptions)
   return { text, error: null };
 }
 
-async function callOpenAI(apiKey: string, model: string, opts: AIRequestOptions): Promise<AIResponse> {
-  const res = await fetch('https://api.openai.com/v1/chat/completions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
-    body: JSON.stringify({
-      model: model || 'gpt-4o',
-      messages: opts.messages,
-      max_tokens: opts.maxTokens || 2048,
-      temperature: opts.temperature ?? 0.7,
-    }),
-  });
-
-  if (!res.ok) {
-    throw new AIError(`OpenAI API error (${res.status})`, getErrorCode(res.status));
-  }
-
-  const json = await res.json();
-  return { text: json.choices?.[0]?.message?.content || '', error: null };
-}
-
-async function callAnthropic(apiKey: string, model: string, opts: AIRequestOptions): Promise<AIResponse> {
-  const systemMsg = opts.messages.find(m => m.role === 'system')?.content;
-  const messages = opts.messages
-    .filter(m => m.role !== 'system')
-    .map(m => ({ role: m.role, content: m.content }));
-
-  const body: any = {
-    model: model || 'claude-sonnet-4-20250514',
-    max_tokens: opts.maxTokens || 2048,
-    messages,
-  };
-  if (systemMsg) body.system = systemMsg;
-
-  const res = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': apiKey,
-      'anthropic-version': '2023-06-01',
-      'anthropic-dangerous-direct-browser-access': 'true',
-    },
-    body: JSON.stringify(body),
-  });
-
-  if (!res.ok) {
-    throw new AIError(`Anthropic API error (${res.status})`, getErrorCode(res.status));
-  }
-
-  const json = await res.json();
-  return { text: json.content?.[0]?.text || '', error: null };
-}
-
 async function callCustom(apiKey: string, baseUrl: string, model: string, opts: AIRequestOptions): Promise<AIResponse> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
@@ -408,28 +404,30 @@ async function callCustom(apiKey: string, baseUrl: string, model: string, opts: 
   return { text: json.choices?.[0]?.message?.content || '', error: null };
 }
 
-async function callK2Think(apiKey: string, model: string, opts: AIRequestOptions): Promise<AIResponse> {
-  const res = await fetch('https://build-api.k2think.ai/v1/chat/completions', {
+async function callK2Horizon(apiKey: string, model: string, opts: AIRequestOptions): Promise<AIResponse> {
+  const res = await fetch('https://api.ifm.ai/v1/chat/completions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
     body: JSON.stringify({
-      model: model || 'MBZUAI-IFM/K2-Think-v2',
+      model: model || 'IFM/K2-Horizon-375B-A23B',
       messages: opts.messages,
-      max_tokens: opts.maxTokens || 2048,
+      max_tokens: opts.maxTokens || 4096,
       temperature: opts.temperature ?? 0.7,
     }),
   });
 
   if (!res.ok) {
     const errText = await res.text().catch(() => 'Unknown error');
-    throw new AIError(`K2-Think API error (${res.status}): ${errText}`, getErrorCode(res.status));
+    throw new AIError(`K2-Horizon API error (${res.status}): ${errText}`, getErrorCode(res.status));
   }
 
   const json = await res.json();
   const rawContent = json.choices?.[0]?.message?.content || '';
-  const text = extractK2ThinkFinalResponse(rawContent);
+  const text = extractFinalResponse(rawContent);
   return { text, error: null };
 }
+
+const callK2Think = callK2Horizon; // legacy compat
 
 async function callNVIDIA(apiKey: string, model: string, opts: AIRequestOptions): Promise<AIResponse> {
   const res = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', {

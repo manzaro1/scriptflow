@@ -26,6 +26,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { motion } from "framer-motion";
 import { showError } from "@/utils/toast";
 import { callAIFunction, hasGeminiKey } from "@/utils/ai";
+import { extractCharacters } from "@/lib/script-utils";
 import NoApiKeyPrompt from "@/components/NoApiKeyPrompt";
 
 interface ScriptBlock {
@@ -61,6 +62,16 @@ interface ProductionOverseerProps {
 const ProductionOverseer = ({ blocks }: ProductionOverseerProps) => {
   const [loading, setLoading] = useState(false);
   const [analysis, setAnalysis] = useState<AnalysisResult | null>(null);
+  const fallbackCharacters = React.useMemo(() => {
+    const names = extractCharacters(blocks || []);
+    return names.map((name) => ({
+      name,
+      score: 55,
+      status: 'Detected',
+      trend: 'steady',
+      note: 'Detected from script blocks.',
+    }));
+  }, [blocks]);
 
   const fetchAnalysis = async () => {
     if (!hasGeminiKey() || blocks.length < 2) return;
@@ -79,7 +90,8 @@ const ProductionOverseer = ({ blocks }: ProductionOverseerProps) => {
     }
 
     if (data) {
-      setAnalysis(data);
+      const chars = (data.characters && data.characters.length > 0) ? data.characters : fallbackCharacters;
+      setAnalysis({ ...data, characters: chars });
     }
   };
 
@@ -169,7 +181,7 @@ const ProductionOverseer = ({ blocks }: ProductionOverseerProps) => {
               </CardHeader>
               <CardContent className="p-4 pt-0">
                 <div className="space-y-4">
-                  {analysis.characters?.map((char) => (
+                  {(analysis.characters && analysis.characters.length > 0 ? analysis.characters : fallbackCharacters).map((char) => (
                     <div key={char.name} className="space-y-1.5">
                       <div className="flex justify-between items-end">
                         <div className="flex items-center gap-2">
@@ -190,7 +202,7 @@ const ProductionOverseer = ({ blocks }: ProductionOverseerProps) => {
                       )}
                     </div>
                   ))}
-                  {(!analysis.characters || analysis.characters.length === 0) && (
+                  {(!(analysis.characters && analysis.characters.length > 0) && fallbackCharacters.length === 0) && (
                     <p className="text-xs text-muted-foreground text-center py-2">No characters detected</p>
                   )}
                 </div>
@@ -263,7 +275,7 @@ const ProductionOverseer = ({ blocks }: ProductionOverseerProps) => {
                 <CardContent className="p-3 text-center">
                   <Activity size={14} className="mx-auto mb-1 text-muted-foreground" />
                   <p className="text-[10px] font-bold text-muted-foreground uppercase">Characters</p>
-                  <p className="text-lg font-bold">{analysis.characters?.length || 0}</p>
+                  <p className="text-lg font-bold">{(analysis.characters && analysis.characters.length > 0 ? analysis.characters : fallbackCharacters).length || 0}</p>
                 </CardContent>
               </Card>
             </div>

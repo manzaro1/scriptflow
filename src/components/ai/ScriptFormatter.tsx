@@ -7,6 +7,7 @@ import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { aiPrompt } from "@/utils/ai-client";
 import { showError, showSuccess } from "@/utils/toast";
+import { extractJSONFromResponse } from "@/utils/json-extract";
 
 interface ScriptBlock {
   id: string;
@@ -81,13 +82,29 @@ Return ONLY valid JSON array, no markdown fences. If no issues found, return [].
       return;
     }
 
-    try {
-      const parsed = JSON.parse(text.trim());
-      if (Array.isArray(parsed)) {
-        setIssues(parsed);
-      }
-    } catch {
-      showError("Failed to parse formatting results.");
+    const parsed = extractJSONFromResponse(text);
+    let items: any[] | null = null;
+    if (Array.isArray(parsed)) {
+      items = parsed;
+    } else if (parsed && typeof parsed === 'object') {
+      const wrapped = parsed.issues || parsed.results || parsed.data || parsed.diagnostics || parsed.items;
+      if (Array.isArray(wrapped)) items = wrapped;
+    }
+
+    if (items) {
+      const normalized = items
+        .filter((it) => it && typeof it === 'object')
+        .map((it) => ({
+          blockIndex: Number.isFinite(Number(it.blockIndex)) ? Number(it.blockIndex) : 0,
+          currentType: String(it.currentType || it.current || 'action'),
+          suggestedType: String(it.suggestedType || it.suggested || it.type || 'action'),
+          issue: String(it.issue || it.problem || it.description || 'Formatting issue'),
+          fixedContent: String(it.fixedContent || it.fixed || it.content || ''),
+        }));
+      setIssues(normalized);
+    } else {
+      console.error('[ScriptFormatter] Failed to parse:', text?.substring(0, 200));
+      showError("Failed to parse formatting results. Please try again.");
     }
   };
 

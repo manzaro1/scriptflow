@@ -1,28 +1,12 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { useAuth } from '@/hooks/use-auth';
 import { showError, showSuccess } from '@/utils/toast';
-import { api } from '@/lib/api';
 
 const GOOGLE_CLIENT_ID = '279400588866-7r2i1pece4qa8t59i5pb1ne20qpo4uol.apps.googleusercontent.com';
-
-// Add type declarations for Google Sign-In
-declare global {
-  interface Window {
-    google?: {
-      accounts: {
-        id: {
-          initialize: (config: any) => void;
-          renderButton: (element: HTMLElement, config: any) => void;
-          prompt: () => void;
-        };
-      };
-    };
-  }
-}
 
 function Login() {
   const [email, setEmail] = useState('');
@@ -32,22 +16,18 @@ function Login() {
   const [googleLoading, setGoogleLoading] = useState(false);
   const [googleInitialized, setGoogleInitialized] = useState(false);
   const navigate = useNavigate();
-  const { signIn, signUp } = useAuth();
+  const [searchParams] = useSearchParams();
+  const requestedRedirect = searchParams.get('redirect');
+  const redirectTo = requestedRedirect?.startsWith('/') && !requestedRedirect.startsWith('//') ? requestedRedirect : '/dashboard';
+  const { signIn, signUp, signInWithGoogle } = useAuth();
   const googleButtonRef = useRef<HTMLDivElement>(null);
 
   // Define the callback with useCallback to avoid stale closures
   const handleGoogleSignIn = useCallback(async (response: { credential: string }) => {
     setGoogleLoading(true);
     try {
-      const result = await api.signInWithGoogle(response.credential);
-      
-      // Check if user needs to complete profile
-      const user = await api.getUser();
-      if (user.profile_complete === 0 || user.profile_complete === null) {
-        navigate('/profile-setup');
-      } else {
-        navigate('/dashboard');
-      }
+      await signInWithGoogle(response.credential);
+      navigate(redirectTo, { replace: true });
     } catch (err: any) {
       const errorMsg = err.message || 'Google sign-in failed';
       showError(errorMsg);
@@ -55,24 +35,23 @@ function Login() {
     } finally {
       setGoogleLoading(false);
     }
-  }, [navigate]);
+  }, [navigate, redirectTo, signInWithGoogle]);
 
   // Initialize Google Sign-In when window.google becomes available
   useEffect(() => {
     const initGoogle = () => {
       if (window.google && googleButtonRef.current && !googleInitialized) {
         try {
-          window.google.accounts.id.initialize({
+          (window.google as any).accounts.id.initialize({
             client_id: GOOGLE_CLIENT_ID,
             callback: handleGoogleSignIn,
-            auto_select: false,
             cancel_on_tap_outside: true,
           });
 
-          window.google.accounts.id.renderButton(googleButtonRef.current, {
+          (window.google as any).accounts.id.renderButton(googleButtonRef.current, {
             theme: 'outline',
             size: 'large',
-            width: googleButtonRef.current.offsetWidth || 300,
+            width: String(googleButtonRef.current.offsetWidth || 300),
             text: 'continue_with',
           });
           
@@ -110,7 +89,7 @@ function Login() {
       } else {
         await signIn(email, password);
       }
-      navigate('/dashboard');
+      navigate(redirectTo, { replace: true });
     } catch (err: any) {
       showError(err.message || 'Authentication failed');
     } finally {
@@ -138,7 +117,18 @@ function Login() {
             />
           </div>
           <div className="space-y-2">
-            <Label htmlFor="password">Password</Label>
+            <div className="flex items-center justify-between">
+              <Label htmlFor="password">Password</Label>
+              {!isSignUp && (
+                <button
+                  type="button"
+                  onClick={() => navigate('/forgot-password')}
+                  className="text-xs text-primary hover:underline"
+                >
+                  Forgot password?
+                </button>
+              )}
+            </div>
             <Input
               id="password"
               type="password"

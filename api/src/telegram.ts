@@ -1,15 +1,13 @@
 // Telegram Bot Handler for ScriptFlow
 import { config } from 'dotenv';
 config({ path: '/home/workspace/scriptflow/api/.env' });
+import { incrementTelegramUsage } from './payments';
 
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
 
 // Get AI config from database (with fallback to env)
 const getAIConfig = async (db: any) => {
-  let apiKey = process.env.AI_API_KEY || "";
-  let baseUrl = process.env.AI_BASE_URL || "";
-  let model = process.env.AI_MODEL || "";
-  let provider = 'k2think';
+  let provider = 'agnes';
 
   try {
     const result = db.query('SELECT value FROM ai_config WHERE key = ?').get('provider');
@@ -20,6 +18,10 @@ const getAIConfig = async (db: any) => {
     console.log('[TELEGRAM] Could not read provider from database');
   }
 
+  let apiKey = '';
+  let baseUrl = '';
+  let model = '';
+
   if (provider === 'nvidia') {
     apiKey = process.env.NVIDIA_API_KEY || '';
     baseUrl = 'https://integrate.api.nvidia.com/v1';
@@ -28,20 +30,43 @@ const getAIConfig = async (db: any) => {
     apiKey = process.env.NVIDIA_FALLBACK_KEY || '';
     baseUrl = 'https://integrate.api.nvidia.com/v1';
     model = process.env.NVIDIA_FALLBACK_MODEL || 'qwen/qwen3.5-122b-a10b';
-  } else {
+  } else if (provider === 'k2horizon' || provider === 'ifm') {
     apiKey = process.env.AI_API_KEY || '';
-    baseUrl = 'https://build-api.k2think.ai/v1';
-    model = 'MBZUAI-IFM/K2-Think-v2';
+    baseUrl = process.env.AI_BASE_URL || 'https://api.ifm.ai/v1';
+    model = process.env.AI_MODEL || 'IFM/K2-Horizon-375B-A23B';
+  } else {
+    // Default: Agnes (current ScriptFlow primary in .env)
+    provider = 'agnes';
+    apiKey = process.env.AGNES_API_KEY || process.env.AI_API_KEY || '';
+    baseUrl = (process.env.AGNES_BASE_URL || process.env.AI_BASE_URL || 'https://apihub.agnes-ai.com/v1').replace(/\/$/, '');
+    model = process.env.AGNES_CHAT_MODEL || process.env.AGNES_MODEL || process.env.AI_MODEL || 'agnes-3.0-flash';
+  }
+
+  // Safety: if selected provider is misconfigured, prefer Agnes when available
+  if ((!apiKey || !baseUrl) && (process.env.AGNES_API_KEY || process.env.AGNES_BASE_URL)) {
+    provider = 'agnes';
+    apiKey = process.env.AGNES_API_KEY || apiKey;
+    baseUrl = (process.env.AGNES_BASE_URL || baseUrl || 'https://apihub.agnes-ai.com/v1').replace(/\/$/, '');
+    model = process.env.AGNES_CHAT_MODEL || process.env.AGNES_MODEL || model || 'agnes-3.0-flash';
   }
 
   console.log('[TELEGRAM] Provider:', provider, '| Model:', model);
   return { apiKey, baseUrl, model };
 };
 
+// IFM multi-turn: assistant history messages must replay reasoning_content verbatim
+function withReasoning(msgs: any[]): any[] {
+  return msgs.map((m) =>
+    m.role === 'assistant' && m.reasoning_content === undefined
+      ? { ...m, reasoning_content: '' }
+      : m
+  );
+}
+
 // Helper: Extract final response from K2 model output
 function extractFinalResponse(content: string): string {
   if (!content) return '';
-  let trimmed = content.trim();
+  const trimmed = content.trim();
 
   if (trimmed.length < 3) {
     console.log('[TELEGRAM] Very short response:', trimmed);
@@ -127,10 +152,11 @@ function extractFinalResponse(content: string): string {
 // AI request with fallback
 async function aiRequestWithFallback(messages: any[], maxTokens = 300, temperature = 0.8, db: any): Promise<string> {
   const dbConfig = await getAIConfig(db);
-  
+
+  const primaryName = dbConfig.model || 'configured provider';
   if (dbConfig.apiKey && dbConfig.baseUrl) {
     try {
-      console.log(`[AI] Trying database config: ${dbConfig.model}...`);
+      console.log(`[AI] Trying ${primaryName}...`);
       const res = await fetch(`${dbConfig.baseUrl}/chat/completions`, {
         method: 'POST',
         headers: {
@@ -144,28 +170,41 @@ async function aiRequestWithFallback(messages: any[], maxTokens = 300, temperatu
           temperature,
         }),
       });
-      
+
       if (res.ok) {
         const data = await res.json();
         const rawContent = data.choices?.[0]?.message?.content || '';
-        console.log(`[AI] Database config succeeded`);
+        console.log(`[AI] ${primaryName} succeeded`);
         return extractFinalResponse(rawContent);
       }
+
+      const errText = await res.text().catch(() => '');
+      console.log(`[AI] ${primaryName} failed: ${res.status} ${errText.slice(0, 200)}`);
     } catch (err: any) {
-      console.log(`[AI] Database config error: ${err.message}`);
+      console.log(`[AI] ${primaryName} error: ${err.message}`);
     }
   }
 
   const fallbacks = [
-    { name: 'K2-Think', apiKey: process.env.AI_API_KEY, baseUrl: process.env.AI_BASE_URL, model: process.env.AI_MODEL },
-    { name: 'NVIDIA-Kimi', apiKey: process.env.NVIDIA_API_KEY, baseUrl: 'https://integrate.api.nvidia.com/v1', model: 'moonshotai/kimi-k2.5' },
-    { name: 'NVIDIA-Qwen', apiKey: process.env.NVIDIA_FALLBACK_KEY, baseUrl: 'https://integrate.api.nvidia.com/v1', model: 'qwen/qwen3.5-122b-a10b' },
+    { name: 'Agnes', apiKey: process.env.AGNES_API_KEY, baseUrl: (process.env.AGNES_BASE_URL || 'https://apihub.agnes-ai.com/v1').replace(/\/$/, ''), model: process.env.AGNES_CHAT_MODEL || process.env.AGNES_MODEL || 'agnes-3.0-flash' },
+    { name: 'IFM-K2-Horizon', apiKey: process.env.AI_API_KEY, baseUrl: (process.env.AI_BASE_URL || 'https://api.ifm.ai/v1').replace(/\/$/, ''), model: process.env.AI_MODEL || 'IFM/K2-Horizon-375B-A23B' },
+    { name: 'NVIDIA', apiKey: process.env.NVIDIA_API_KEY, baseUrl: process.env.NVIDIA_BASE_URL || 'https://integrate.api.nvidia.com/v1', model: process.env.NVIDIA_MODEL || 'moonshotai/kimi-k2.6' },
+    { name: 'NVIDIA-Fallback', apiKey: process.env.NVIDIA_FALLBACK_KEY, baseUrl: 'https://integrate.api.nvidia.com/v1', model: process.env.NVIDIA_FALLBACK_MODEL || 'z-ai/glm-5.3' },
   ];
+
+  const tried = new Set<string>();
+  if (dbConfig.apiKey && dbConfig.baseUrl && dbConfig.model) {
+    tried.add(`${dbConfig.baseUrl}|${dbConfig.model}|${dbConfig.apiKey}`);
+  }
 
   for (const cfg of fallbacks) {
     if (!cfg.apiKey || !cfg.baseUrl) continue;
+    const key = `${cfg.baseUrl}|${cfg.model}|${cfg.apiKey}`;
+    if (tried.has(key)) continue;
+    tried.add(key);
+
     try {
-      console.log(`[AI] Trying fallback ${cfg.name}...`);
+      console.log(`[AI] Trying fallback ${cfg.name} (${cfg.model})...`);
       const res = await fetch(`${cfg.baseUrl}/chat/completions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${cfg.apiKey}` },
@@ -173,8 +212,12 @@ async function aiRequestWithFallback(messages: any[], maxTokens = 300, temperatu
       });
       if (res.ok) {
         const data = await res.json();
-        return extractFinalResponse(data.choices?.[0]?.message?.content || '');
+        const rawContent = data.choices?.[0]?.message?.content || '';
+        console.log(`[AI] Fallback ${cfg.name} succeeded`);
+        return extractFinalResponse(rawContent);
       }
+      const errText = await res.text().catch(() => '');
+      console.log(`[AI] Fallback ${cfg.name} failed: ${res.status} ${errText.slice(0, 200)}`);
     } catch (err: any) {
       console.log(`[AI] ${cfg.name} error: ${err.message}`);
     }
@@ -253,7 +296,7 @@ async function handleCallbackQuery(callbackQuery: any, db: any) {
     const scripts = db.query('SELECT id, title FROM scripts WHERE user_id = ? ORDER BY updated_at DESC LIMIT 10').all(userId);
     
     if (scripts.length === 0) {
-      await sendTelegramMessage(chatId, '📝 No scripts found. Create one at scriptflow-zaro.zocomputer.io');
+      await sendTelegramMessage(chatId, '📝 No scripts found. Create one at https://www.skriptflo.com');
       return;
     }
     
@@ -361,7 +404,7 @@ Just type your thoughts!
     }
     
     // Extract characters from script
-    let characters: string[] = [];
+    const characters: string[] = [];
     let currentChar = '';
     try {
       const content = JSON.parse(script.content || '[]');
@@ -423,7 +466,7 @@ Just type your thoughts!
     const script = db.query('SELECT content FROM scripts WHERE id = ?').get(selected.script_id) as any;
     
     // Get character dialogue
-    let characterDialogue: string[] = [];
+    const characterDialogue: string[] = [];
     let currentCharacter = '';
     try {
       const content = JSON.parse(script.content || '[]');
@@ -521,7 +564,7 @@ You're having a real conversation. Be yourself. Speak naturally. Have real feeli
     
     const script = db.query('SELECT content, created_at, updated_at FROM scripts WHERE id = ?').get(selected.script_id) as any;
     
-    let stats = { scenes: 0, characters: new Set<string>(), dialogue: 0, action: 0 };
+    const stats = { scenes: 0, characters: new Set<string>(), dialogue: 0, action: 0 };
     try {
       const content = JSON.parse(script.content || '[]');
       for (const block of content) {
@@ -550,7 +593,26 @@ You're having a real conversation. Be yourself. Speak naturally. Have real feeli
 }
 
 // Handle Telegram webhook
+let brainstormSchemaChecked = false;
+function ensureBrainstormSchema(db: any) {
+  if (brainstormSchemaChecked) return;
+  try {
+    const cols = db.query('PRAGMA table_info(telegram_brainstorm)').all() as any[];
+    if (cols.length > 0) {
+      const names = cols.map((c: any) => c.name);
+      if (!names.includes('script_id')) db.run('ALTER TABLE telegram_brainstorm ADD COLUMN script_id TEXT');
+      if (!names.includes('messages')) db.run("ALTER TABLE telegram_brainstorm ADD COLUMN messages TEXT DEFAULT '[]'");
+      if (!names.includes('ideas')) db.run("ALTER TABLE telegram_brainstorm ADD COLUMN ideas TEXT DEFAULT '[]'");
+    }
+    brainstormSchemaChecked = true;
+  } catch (e) {
+    console.error('[TELEGRAM] brainstorm schema migration failed:', e);
+  }
+}
+
 export async function handleTelegramWebhook(body: any, db: any) {
+  ensureBrainstormSchema(db);
+
   // Handle callback queries (button clicks)
   if (body.callback_query) {
     await handleCallbackQuery(body.callback_query, db);
@@ -625,7 +687,7 @@ Tap below to see your scripts:`;
 
 To connect your ScriptFlow account:
 
-1. Open ScriptFlow: https://scriptflow-zaro.zocomputer.io
+1. Open ScriptFlow: https://www.skriptflo.com
 2. Go to Profile → Telegram
 3. Enter this code: <code>${linkCode}</code>
 
@@ -647,7 +709,7 @@ Your code expires in 10 minutes.`);
       const scripts = db.query('SELECT id, title FROM scripts WHERE user_id = ? ORDER BY updated_at DESC LIMIT 10').all(userId);
       
       if (scripts.length === 0) {
-        await sendTelegramMessage(chatId, '📝 No scripts found. Create one at scriptflow-zaro.zocomputer.io');
+        await sendTelegramMessage(chatId, '📝 No scripts found. Create one at https://www.skriptflo.com');
         return { ok: true };
       }
 
@@ -724,32 +786,12 @@ Just type your thoughts!
         [telegramId, topic]);
       
       await sendTypingIndicator(chatId);
-      
-      const aiConfig = await getAIConfig(db);
-      const aiRes = await fetch(`${aiConfig.baseUrl}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${aiConfig.apiKey}`,
-        },
-        body: JSON.stringify({
-          model: aiConfig.model,
-          messages: [
-            { role: 'system', content: `You are a creative writing partner helping brainstorm "${topic}". Be encouraging, ask probing questions, suggest creative directions. Keep responses concise (2-4 sentences). Ask one clarifying question.` },
-            { role: 'user', content: `I want to discuss: ${topic}` }
-          ],
-          max_tokens: 500,
-          temperature: 0.85,
-        }),
-      });
 
-      if (!aiRes.ok) {
-        throw new Error(`AI API error: ${aiRes.status}`);
-      }
+      const response = await aiRequestWithFallback([
+        { role: 'system', content: `You are a creative writing partner helping brainstorm "${topic}". Be encouraging, ask probing questions, suggest creative directions. Keep responses concise (2-4 sentences). Ask one clarifying question.` },
+        { role: 'user', content: `I want to discuss: ${topic}` }
+      ], 500, 0.85, db);
 
-      const aiData = await aiRes.json();
-      const response = extractFinalResponse(aiData.choices?.[0]?.message?.content || '...');
-      
       await sendTelegramMessage(chatId, `💡 <b>${topic}</b>\n\n${response}\n\n<i>/idea [text] - Save breakthrough\n/summary - View ideas\n/end - Stop</i>`);
       return { ok: true };
     }
@@ -871,7 +913,7 @@ Just type your thoughts!
       const script = db.query('SELECT content FROM scripts WHERE id = ?').get(selected.script_id) as any;
       
       // Get new character's dialogue
-      let newCharDialogue: string[] = [];
+      const newCharDialogue: string[] = [];
       let currentChar = '';
       try {
         const content = JSON.parse(script.content || '[]');
@@ -899,7 +941,7 @@ Just type your thoughts!
       db.run('UPDATE telegram_sessions SET character_name = ? WHERE telegram_id = ?', [multiCharSession, telegramId]);
 
       // Get original character dialogue for context
-      let originalCharDialogue: string[] = [];
+      const originalCharDialogue: string[] = [];
       currentChar = '';
       try {
         const content = JSON.parse(script.content || '[]');
@@ -942,34 +984,14 @@ Format:
 
       await sendTypingIndicator(chatId);
 
-      const aiConfig = await getAIConfig(db);
-      const aiRes = await fetch(`${aiConfig.baseUrl}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${aiConfig.apiKey}`,
-        },
-        body: JSON.stringify({
-          model: aiConfig.model,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: `${newCharacterName} just joined. Both characters acknowledge each other and the user. Keep it brief.` }
-          ],
-          max_tokens: 600,
-          temperature: 0.85,
-        }),
-      });
+      const response = await aiRequestWithFallback([
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: `${newCharacterName} just joined. Both characters acknowledge each other and the user. Keep it brief.` }
+      ], 600, 0.85, db);
 
-      if (!aiRes.ok) {
-        throw new Error(`AI API error: ${aiRes.status}`);
-      }
-
-      const aiData = await aiRes.json();
-      const response = extractFinalResponse(aiData.choices?.[0]?.message?.content || '...');
-      
       db.run('INSERT INTO telegram_conversations (telegram_id, role, content) VALUES (?, ?, ?)', 
         [telegramId, 'assistant', response]);
-      
+
       await sendTelegramMessage(chatId, `📞 <b>${newCharacterName} joined!</b>\n\n${response}\n\n<i>💬 Reply to continue\n/end - Stop chat</i>`);
       return { ok: true };
     }
@@ -992,31 +1014,11 @@ Format:
 
       await sendTypingIndicator(chatId);
 
-      const aiConfig = await getAIConfig(db);
-      const aiRes = await fetch(`${aiConfig.baseUrl}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${aiConfig.apiKey}`,
-        },
-        body: JSON.stringify({
-          model: aiConfig.model,
-          messages: [
-            { role: 'system', content: 'You are a dialogue quality analyzer. Analyze the given dialogue and provide a score (1-10) and brief feedback on authenticity, subtext, and emotional impact. Return ONLY: Score: X/10 - [brief feedback]' },
-            { role: 'user', content: `Analyze this dialogue:\n\n"${dialogue}"` }
-          ],
-          max_tokens: 150,
-          temperature: 0.3,
-        }),
-      });
+      const feedback = await aiRequestWithFallback([
+        { role: 'system', content: 'You are a dialogue quality analyzer. Analyze the given dialogue and provide a score (1-10) and brief feedback on authenticity, subtext, and emotional impact. Return ONLY: Score: X/10 - [brief feedback]' },
+        { role: 'user', content: `Analyze this dialogue:\n\n"${dialogue}"` }
+      ], 150, 0.3, db);
 
-      if (!aiRes.ok) {
-        throw new Error(`AI API error: ${aiRes.status}`);
-      }
-
-      const aiData = await aiRes.json();
-      const feedback = extractFinalResponse(aiData.choices?.[0]?.message?.content || 'Analysis unavailable');
-      
       await sendTelegramMessage(chatId, `📝 <b>Dialogue Analysis:</b>\n\n${feedback}`);
       return { ok: true };
     }
@@ -1089,6 +1091,13 @@ Format:
     const links = db.query('SELECT * FROM telegram_links WHERE telegram_id = ?').all(telegramId);
     
     if (links.length > 0 && !((links[0] as any).user_id as string).startsWith('PENDING_')) {
+      // Daily chat limit per subscription tier
+      const tgUsage = incrementTelegramUsage(telegramId);
+      if (!tgUsage.allowed) {
+        await sendTelegramMessage(chatId, `🚫 <b>Daily chat limit reached</b>\n\n${tgUsage.reason}`);
+        return { ok: true };
+      }
+
       // Check for active character chat
       const sessions = db.query('SELECT * FROM telegram_sessions WHERE telegram_id = ?').all(telegramId);
       
@@ -1100,38 +1109,18 @@ Format:
         
         const history = db.query('SELECT role, content FROM telegram_conversations WHERE telegram_id = ? ORDER BY id ASC').all(telegramId);
         
-        const messages = (history as any[]).slice(-10).map((h: any) => ({
+        const messages = withReasoning((history as any[]).slice(-10).map((h: any) => ({
           role: h.role,
           content: h.content
-        }));
+        })));
 
         await sendTypingIndicator(chatId);
 
-        const aiConfig = await getAIConfig(db);
-        const aiRes = await fetch(`${aiConfig.baseUrl}/chat/completions`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${aiConfig.apiKey}`,
-          },
-          body: JSON.stringify({
-            model: aiConfig.model,
-            messages,
-            max_tokens: 500,
-            temperature: 0.8,
-          }),
-        });
+        const response = await aiRequestWithFallback(messages, 500, 0.8, db);
 
-        if (!aiRes.ok) {
-          throw new Error(`AI API error: ${aiRes.status}`);
-        }
-
-        const aiData = await aiRes.json();
-        const response = extractFinalResponse(aiData.choices?.[0]?.message?.content || '...');
-        
         db.run('INSERT INTO telegram_conversations (telegram_id, role, content) VALUES (?, ?, ?)', 
           [telegramId, 'assistant', response]);
-        
+
         await sendTelegramMessage(chatId, `🎭 <b>${characterName}:</b>\n\n${response}`);
         return { ok: true };
       }
@@ -1141,47 +1130,27 @@ Format:
       
       if (brainstorm) {
         const history = db.query('SELECT role, content FROM telegram_conversations WHERE telegram_id = ? ORDER BY id ASC').all(telegramId);
-        const messages = (history as any[])
+        const messages = withReasoning((history as any[])
           .filter((h: any) => h.role !== 'system' || h.content !== 'BRAINSTORM_SESSION')
           .slice(-8)
           .map((h: any) => ({
             role: h.role === 'system' ? 'system' : h.role,
             content: h.content
-          }));
+          })));
 
         await sendTypingIndicator(chatId);
 
-        const aiConfig = await getAIConfig(db);
-        const aiRes = await fetch(`${aiConfig.baseUrl}/chat/completions`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${aiConfig.apiKey}`,
-          },
-          body: JSON.stringify({
-            model: aiConfig.model,
-            messages: [
-              { role: 'system', content: `You are a creative writing partner helping brainstorm "${brainstorm.topic}". Be encouraging, ask probing questions, suggest creative directions. Keep responses concise (2-4 sentences).` },
-              ...messages,
-              { role: 'user', content: text }
-            ],
-            max_tokens: 500,
-            temperature: 0.85,
-          }),
-        });
+        const response = await aiRequestWithFallback(withReasoning([
+          { role: 'system', content: `You are a creative writing partner helping brainstorm "${brainstorm.topic}". Be encouraging, ask probing questions, suggest creative directions. Keep responses concise (2-4 sentences).` },
+          ...messages,
+          { role: 'user', content: text }
+        ]), 500, 0.85, db);
 
-        if (!aiRes.ok) {
-          throw new Error(`AI API error: ${aiRes.status}`);
-        }
-
-        const aiData = await aiRes.json();
-        const response = extractFinalResponse(aiData.choices?.[0]?.message?.content || '...');
-        
         db.run('INSERT INTO telegram_conversations (telegram_id, role, content) VALUES (?, ?, ?)', 
           [telegramId, 'user', text]);
         db.run('INSERT INTO telegram_conversations (telegram_id, role, content) VALUES (?, ?, ?)', 
           [telegramId, 'assistant', response]);
-        
+
         await sendTelegramMessage(chatId, `💡 ${response}\n\n<i>/idea [text] - Save breakthrough\n/summary - View ideas\n/end - Stop</i>`);
         return { ok: true };
       }

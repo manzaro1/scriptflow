@@ -1,0 +1,20 @@
+{
+  "campaign": "ScriptFlow CRM Marketing Campaign",
+  "created_at": "2026-12-13",
+  "stages": [
+    "New",
+    "Researched",
+    "Contact Verified",
+    "Outreach Drafted",
+    "Sent",
+    "Replied",
+    "Demo/Meeting",
+    "Pilot/Trial",
+    "Won",
+    "Lost/Nurture"
+  ],
+  "counts": {
+    "New": 41
+  },
+  "next_batch_rule": "Max 5 sends/day, Malawi/Africa priority A first, follow-ups only after approval."
+}

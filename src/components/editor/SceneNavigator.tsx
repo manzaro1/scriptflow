@@ -9,17 +9,21 @@ interface SceneNavigatorProps {
   sceneSlugs: any[];
   focusedBlockId: string | null;
   onSceneClick: (id: string) => void;
+  inSheet?: boolean;
 }
 
-const SceneNavigator = ({ blocks, sceneSlugs, focusedBlockId, onSceneClick }: SceneNavigatorProps) => {
+const SceneNavigator = ({ blocks, sceneSlugs, focusedBlockId, onSceneClick, inSheet }: SceneNavigatorProps) => {
   return (
-    <aside className="w-64 border-r bg-background hidden lg:flex flex-col shrink-0">
+    <aside className={cn("w-64 border-r bg-background flex-col shrink-0", inSheet ? "flex w-full h-full" : "hidden lg:flex")}>
       <div className="p-4 border-b">
         <h3 className="text-xs font-bold uppercase tracking-wider text-muted-foreground mb-4 flex items-center gap-2">
           <Hash size={12} />
           Scene Navigator
         </h3>
         <div className="space-y-0.5">
+          {sceneSlugs.length === 0 && (
+            <p className="text-xs text-muted-foreground py-2">No scene headings yet. Add a Scene Heading element to start a scene.</p>
+          )}
           {sceneSlugs.map((b, i) => {
             const sceneCharCount = (() => {
               const blockIndex = blocks.indexOf(b);

@@ -1,0 +1,90 @@
+app.post('/api/ai/chat', authMiddleware, async (c) => {
+  const user = c.get('user');
+  
+  // Check AI access
+  if (!hasAIAccess(user.userId)) {
+    return c.json({ error: 'AI features require a paid subscription. Upgrade to access AI Studio!', requiresUpgrade: true }, 403);
+  }
+  
+  if (!AI_API_KEY || !AI_BASE_URL) {
+    return c.json({ error: 'AI provider not configured' }, 500);
+  }
+
+  const body = await c.req.json();
+  const { messages, max_tokens, temperature, model } = body;
+
+  if (!messages || !Array.isArray(messages)) {
+    return c.json({ error: 'messages array is required' }, 400);
+  }
+
+  // Helper to call AI with fallback
+  async function callAIWithFallback(apiKey: string, baseUrl: string, modelName: string): Promise<any> {
+    const res = await fetch(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: modelName,
+        messages,
+        max_tokens: max_tokens || 2048,
+        temperature: temperature ?? 0.7,
+      }),
+    });
+    
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`AI provider error (${res.status}): ${errText}`);
+    }
+    
+    return res.json();
+  }
+
+  try {
+    // Try primary AI (IFM K2-Horizon)
+    const data = await callAIWithFallback(AI_API_KEY, AI_BASE_URL, model || AI_MODEL);
+    const rawContent = data.choices?.[0]?.message?.content || '';
+    
+    // Extract final response from reasoning-capable output
+    const finalContent = extractFinalResponse(rawContent);
+    
+    // Return modified response with cleaned content
+    return c.json({
+      ...data,
+      choices: [{
+        ...data.choices[0],
+        message: {
+          ...data.choices[0].message,
+          content: finalContent
+        }
+      }]
+    });
+  } catch (err: any) {
+    console.error('[AI] Primary failed:', err.message);
+    
+    // Try NVIDIA fallback
+    if (NVIDIA_API_KEY) {
+      try {
+        console.log('[AI] Trying NVIDIA fallback...');
+        const data = await callAIWithFallback(NVIDIA_API_KEY, NVIDIA_BASE_URL, NVIDIA_MODEL);
+        return c.json(data);
+      } catch (nvidiaErr: any) {
+        console.error('[AI] NVIDIA fallback failed:', nvidiaErr.message);
+        
+        // Try secondary NVIDIA fallback
+        if (NVIDIA_FALLBACK_KEY) {
+          try {
+            console.log('[AI] Trying secondary NVIDIA fallback...');
+            const data = await callAIWithFallback(NVIDIA_FALLBACK_KEY, NVIDIA_BASE_URL, NVIDIA_FALLBACK_MODEL);
+            return c.json(data);
+          } catch (fallbackErr: any) {
+            console.error('[AI] All fallbacks failed:', fallbackErr.message);
+          }
+        }
+      }
+    }
+    
+    return c.json({ error: err.message || 'AI request failed' }, 500);
+  }
+});

@@ -82,8 +82,15 @@ CRITICAL: Return ONLY valid JSON array. No markdown fences.`,
     }
 
     const parsed = extractJSONFromResponse(text);
+    let items: any[] | null = null;
     if (Array.isArray(parsed)) {
-      setScenes(parsed);
+      items = parsed;
+    } else if (parsed && typeof parsed === 'object') {
+      const wrapped = parsed.scenes || parsed.analysis || parsed.results || parsed.data || parsed.items;
+      if (Array.isArray(wrapped)) items = wrapped;
+    }
+    if (items) {
+      setScenes(items.filter(Boolean));
     } else {
       console.error('[ToneMoodAnalyzer] Failed to parse:', text?.substring(0, 200));
       showError("Failed to parse tone analysis. Please try again.");

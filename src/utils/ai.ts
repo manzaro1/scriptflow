@@ -42,12 +42,22 @@ export const callAIFunction = async <T = any>(
 
       case 'ai-character-chat': {
         const { characterName, characterDialogue, userMessage, conversationHistory, characterProfile } = body;
-        const dialogueContext = (characterDialogue || []).slice(0, 10).join('\\n');
-        
+        const dialogueContext = (characterDialogue || [])
+          .slice(0, 10)
+          .map((d: any) => (typeof d === 'string' ? d : `${d?.scene ? `[${d.scene}] ` : ''}${d?.line || ''}`))
+          .join('\n');
+
         // Enhanced character context with profile data
-        const profileContext = characterProfile 
-          ? `\\n\\nCHARACTER DETAILS:\\n- Role: ${characterProfile.role || 'Unknown'}\\n- Age: ${characterProfile.age || 'Unknown'}\\n- Setting: ${characterProfile.setting || 'Various'}\\n- Scenes: ${characterProfile.scenes?.length || 0} scenes\\n- Dialogue blocks: ${characterProfile.dialogues?.length || 0} lines\\n- Interacts with: ${characterProfile.interactions?.join(', ') || 'Various characters'}`
+        const profileContext = characterProfile
+          ? `\n\nCHARACTER DETAILS:\n- Role: ${characterProfile.role || 'Unknown'}\n- Age: ${characterProfile.age || 'Unknown'}\n- Setting: ${characterProfile.setting || 'Various'}\n- Scenes: ${characterProfile.scenes?.length || 0} scenes\n- Dialogue blocks: ${characterProfile.dialogues?.length || 0} lines\n- Interacts with: ${characterProfile.interactions?.join(', ') || 'Various characters'}`
           : '';
+
+        const history = (conversationHistory || [])
+          .filter((m: any) => m?.content && m?.id !== '1')
+          .map((m: any) => ({
+            role: m.role === 'user' ? 'user' : 'assistant',
+            content: m.content,
+          })) as Array<{ role: 'user' | 'assistant'; content: string }>;
 
         const { text, error } = await aiChat({
           messages: [
@@ -73,10 +83,7 @@ RULES:
 
 Be ${characterName}. Respond as yourself.`,
             },
-            ...(conversationHistory || []).map((m: any) => ({
-              role: m.role as 'user' | 'assistant',
-              content: m.content,
-            })),
+            ...history,
             { role: 'user' as const, content: userMessage },
           ],
           temperature: 0.8,
@@ -117,30 +124,99 @@ Return ONLY valid JSON, no markdown fences.`,
 
       case 'ai-script-analysis': {
         const { blocks: scriptBlocks } = body;
-        const scriptText = (scriptBlocks || [])
-          .map((b: any, i: number) => `[${i}:${b.type}] ${b.content}`)
-          .join('\\n');
+        const rawBlocks = (scriptBlocks || []) as Array<{ type?: string; content?: string }>;
+
+        const normalizeName = (raw: string) => {
+          let name = String(raw || '').replace(/\s+/g, ' ').trim();
+          if (!name) return '';
+          name = name.replace(/\s*\((?:V\.?O\.?|O\.?S\.?|CONT'?D|CONTINUED|VOICEOVER|OFFSCREEN|ON\s*SCREEN)\)\s*$/i, '').trim();
+          name = name.replace(/:$/, '').trim();
+          return name;
+        };
+
+        const isLikelyCharacter = (name: string) => {
+          const normalized = normalizeName(name);
+          if (!normalized) return false;
+          const upper = normalized.toUpperCase();
+          const blocked = new Set(['FADE IN', 'FADE OUT', 'FADE TO BLACK', 'CUT TO', 'SMASH CUT TO', 'DISSOLVE TO', 'THE END', 'END', 'CONTINUED', 'MORE', 'BACK TO SCENE']);
+          if (blocked.has(upper)) return false;
+          if (normalized.length > 40 || normalized.split(/\s+/).length > 6) return false;
+          return /[A-Za-z]/.test(normalized);
+        };
+
+        const detectedCharacterNames = (): string[] => {
+          const seen = new Set<string>();
+          const out: string[] = [];
+          for (const b of rawBlocks) {
+            if (!b || b.type !== 'character') continue;
+            const name = normalizeName(b.content || '');
+            if (!isLikelyCharacter(name)) continue;
+            const key = name.toUpperCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            out.push(name);
+          }
+          if (out.length === 0) {
+            for (let i = 0; i < rawBlocks.length - 1; i++) {
+              const cur = rawBlocks[i];
+              const nxt = rawBlocks[i + 1];
+              if (!cur || !nxt) continue;
+              if (!['dialogue', 'parenthetical'].includes(nxt.type || '')) continue;
+              if (['character', 'slugline', 'transition'].includes(cur.type || '')) continue;
+              const raw = String(cur.content || '').trim();
+              const letters = raw.replace(/[^A-Za-z]/g, '');
+              if (!letters) continue;
+              const upperRatio = letters.replace(/[^A-Z]/g, '').length / letters.length;
+              if (upperRatio < 0.8) continue;
+              const name = normalizeName(raw);
+              if (!isLikelyCharacter(name)) continue;
+              const key = name.toUpperCase();
+              if (seen.has(key)) continue;
+              seen.add(key);
+              out.push(name);
+            }
+          }
+          return out;
+        };
+
+        const fallbackCharacters = detectedCharacterNames();
+        const fallbackCharacterObjects = fallbackCharacters.map((name) => ({
+          name,
+          score: 55,
+          status: 'Detected',
+          trend: 'steady',
+          note: 'Detected from script blocks. Run Analyze again for deeper insights.',
+        }));
+
+        const scriptText = rawBlocks
+          .map((b: any, i: number) => {
+            const type = String(b?.type || 'action');
+            let content = String(b?.content || '').replace(/\s+/g, ' ').trim();
+            if (type === 'character') content = normalizeName(content).toUpperCase();
+            return `[${i}:${type}] ${content}`;
+          })
+          .join('\n');
 
         const { text, error } = await aiPrompt(
-          `You are a professional screenplay analyst. Your job is to analyze screenplays and provide actionable insights.
+          `You are a professional screenplay analyst. Analyze the screenplay and provide actionable insights.
 
-TASK: Analyze this screenplay and provide:
-1. Character analysis - who are they, how well-developed are they (0-100), what's their status
-2. Pacing analysis - tension, emotional payoff, subplot convergence
-3. Key observations - strengths, warnings, suggestions
-4. Story requirements - what milestones are met or pending
+IMPORTANT:
+- Identify ALL speaking characters, even if formatting is imperfect (mis-typed blocks, missing labels, trailing spaces, V.O./O.S. extensions, or title text mistakenly tagged as character).
+- Do NOT include the script title, scene headings, transitions, or generic labels (e.g. FADE IN, CUT TO, THE END) as characters.
+- If the script clearly has dialogue, "characters" must not be empty.
+- Base your analysis on the actual script content provided.
 
 Return a JSON object with this EXACT structure:
 {
-  "characters": [{ "name": "Character Name", "score": 75, "status": "Well-developed", "trend": "up", "note": "Brief note about character" }],
+  "characters": [{ "name": "CHARACTER NAME", "score": 75, "status": "Well-developed", "trend": "up", "note": "Brief note about character arc/presence" }],
   "pacing": { "tension": 70, "emotionalPayoff": 60, "subplotConvergence": 50, "overallRhythm": "Building momentum" },
-  "observations": [{ "type": "strength", "text": "Strong dialogue" }, { "type": "warning", "text": "Slow pacing in act 2" }],
+  "observations": [{ "type": "strength", "text": "Strong dialogue" }, { "type": "warning", "text": "Slow pacing in act 2" }, { "type": "suggestion", "text": "Clarify motivation" }],
   "requirements": [{ "text": "Inciting incident", "completed": true }, { "text": "Midpoint twist", "completed": false }]
 }
 
 CRITICAL: Return ONLY valid JSON. No explanation, no markdown fences, just the JSON object.`,
-          scriptText.substring(0, 8000),
-          0.3
+          scriptText.substring(0, 12000),
+          0.2
         );
 
         if (error) return { data: null, error };
@@ -149,30 +225,49 @@ CRITICAL: Return ONLY valid JSON. No explanation, no markdown fences, just the J
 
         const parsed = extractJSONFromResponse(text);
         if (parsed) {
-          // Ensure all fields have defaults
+          let characters = Array.isArray(parsed.characters) ? parsed.characters : [];
+          if ((!characters || characters.length === 0) && fallbackCharacterObjects.length > 0) {
+            characters = fallbackCharacterObjects;
+          } else if (Array.isArray(characters)) {
+            characters = characters
+              .map((c: any) => ({
+                name: normalizeName(c?.name || '').toUpperCase() || String(c?.name || '').trim(),
+                score: typeof c?.score === 'number' ? c.score : 55,
+                status: c?.status || 'Detected',
+                trend: c?.trend || 'steady',
+                note: c?.note || '',
+              }))
+              .filter((c: any) => c.name && isLikelyCharacter(c.name));
+            if (characters.length === 0 && fallbackCharacterObjects.length > 0) {
+              characters = fallbackCharacterObjects;
+            }
+          }
+
           const result = {
-            characters: parsed.characters || [],
+            characters,
             pacing: {
-              tension: parsed.pacing?.tension || 50,
-              emotionalPayoff: parsed.pacing?.emotionalPayoff || 50,
-              subplotConvergence: parsed.pacing?.subplotConvergence || 50,
+              tension: typeof parsed.pacing?.tension === 'number' ? parsed.pacing.tension : 50,
+              emotionalPayoff: typeof parsed.pacing?.emotionalPayoff === 'number' ? parsed.pacing.emotionalPayoff : 50,
+              subplotConvergence: typeof parsed.pacing?.subplotConvergence === 'number' ? parsed.pacing.subplotConvergence : 50,
               overallRhythm: parsed.pacing?.overallRhythm || 'Unknown',
             },
-            observations: parsed.observations || [],
-            requirements: parsed.requirements || [],
+            observations: Array.isArray(parsed.observations) ? parsed.observations : [],
+            requirements: Array.isArray(parsed.requirements) ? parsed.requirements : [],
           };
           return { data: result as T, error: null };
         }
-        
+
         console.error('[ai-script-analysis] JSON parse failed, raw:', text?.substring(0, 300));
-        return { 
+        return {
           data: {
-            characters: [],
-            pacing: { tension: 50, emotionalPayoff: 50, subplotConvergence: 50, overallRhythm: 'Unknown' },
-            observations: [{ type: 'warning', text: 'Analysis could not be completed. Please try again.' }],
+            characters: fallbackCharacterObjects,
+            pacing: { tension: 50, emotionalPayoff: 50, subplotConvergence: 50, overallRhythm: fallbackCharacterObjects.length ? 'Analysis pending' : 'Unknown' },
+            observations: fallbackCharacterObjects.length
+              ? [{ type: 'info', text: `Detected ${fallbackCharacterObjects.length} character(s) from script blocks. AI returned an unreadable response; try Analyze again.` }]
+              : [{ type: 'warning', text: 'Analysis could not be completed. Please try again.' }],
             requirements: []
-          } as T, 
-          error: null 
+          } as T,
+          error: null
         };
       }
 

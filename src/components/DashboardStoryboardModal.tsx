@@ -34,7 +34,11 @@ const DashboardStoryboardModal = ({ isOpen, onOpenChange, onRefresh }: Dashboard
   const fetchSummary = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await api.fetchJSON<StoryboardSummaryRow[]>("/api/storyboard/summary");
+      const response = await fetch("/api/storyboard/summary", {
+        headers: { Authorization: `Bearer ${api.getToken()}` },
+      });
+      if (!response.ok) throw new Error("Failed to load storyboard list.");
+      const data = await response.json() as StoryboardSummaryRow[];
       setSummary(data);
     } catch (err) {
       console.error("[DashboardStoryboard] summary", err);

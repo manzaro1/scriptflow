@@ -5,9 +5,9 @@ import SidebarContent from './SidebarContent';
 
 const Sidebar = () => {
   return (
-    <div className="w-64 border-r h-[calc(100vh-64px)] hidden md:flex flex-col p-4 bg-muted/20">
+    <aside className="sticky top-14 hidden h-[calc(100vh-3.5rem)] w-60 shrink-0 flex-col border-r border-sidebar-border bg-sidebar/70 p-3 md:flex">
       <SidebarContent />
-    </div>
+    </aside>
   );
 };
 

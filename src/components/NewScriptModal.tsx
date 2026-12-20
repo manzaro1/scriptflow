@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { 
   Dialog, 
   DialogContent, 
@@ -23,14 +23,36 @@ import {
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Plus, UserPlus, ArrowRight, ArrowLeft, Check, Sparkles, FileText, Edit3, Loader2, MapPin } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 import { showSuccess, showError } from "@/utils/toast";
 import { api } from "@/lib/api";
 import { sanitizeInput } from "@/utils/security";
+import { SCRIPT_TEMPLATES, getTemplate, buildTemplateBlocks } from "@/lib/templates";
 import ScriptUpload from "./ScriptUpload";
 
-const NewScriptModal = ({ children, onComplete }: { children?: React.ReactNode, onComplete?: () => void }) => {
+const NewScriptModal = ({
+  children,
+  onComplete,
+  open: controlledOpen,
+  onOpenChange,
+  initialTemplate,
+  hideTrigger = false,
+}: {
+  children?: React.ReactNode;
+  onComplete?: () => void;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  initialTemplate?: string;
+  hideTrigger?: boolean;
+}) => {
+  const navigate = useNavigate();
   const [step, setStep] = useState(1);
-  const [isOpen, setIsOpen] = useState(false);
+  const [internalOpen, setInternalOpen] = useState(false);
+  const isOpen = controlledOpen ?? internalOpen;
+  const setIsOpen = (next: boolean) => {
+    setInternalOpen(next);
+    onOpenChange?.(next);
+  };
   const [creationMode, setCreationMode] = useState<'scratch' | 'upload'>('scratch');
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
   const [extractedBlocks, setExtractedBlocks] = useState<any[]>([]);
@@ -42,8 +64,21 @@ const NewScriptModal = ({ children, onComplete }: { children?: React.ReactNode, 
   // Script form state
   const [title, setTitle] = useState('');
   const [author, setAuthor] = useState('Alex Rivers');
-  const [genre, setGenre] = useState('sci-fi');
+  const [genre, setGenre] = useState('Sci-Fi');
+  const [selectedTemplate, setSelectedTemplate] = useState('blank');
   const [setting, setSetting] = useState('');
+
+  // Sync the template choice (and genre) whenever the dialog is opened
+  useEffect(() => {
+    if (isOpen) {
+      const tid = initialTemplate || 'blank';
+      setSelectedTemplate(tid);
+      setGenre(getTemplate(tid).genre);
+      setCreationMode('scratch');
+      setStep(1);
+    }
+     
+  }, [isOpen, initialTemplate]);
   
   // Character form state
   const [charName, setCharName] = useState('');
@@ -86,11 +121,8 @@ const NewScriptModal = ({ children, onComplete }: { children?: React.ReactNode, 
         content = extractedBlocks;
         scriptTitle = sanitizeInput(title) || sanitizeInput(extractedTitle) || 'Untitled Screenplay';
       } else {
-        // Fresh script with placeholder content
-        content = [
-          { id: '1', type: 'slugline', content: 'EXT. NEW SCENE - DAY' },
-          { id: '2', type: 'action', content: 'The story begins here...' }
-        ];
+        // Fresh script scaffolded from the chosen template
+        content = buildTemplateBlocks(selectedTemplate);
         scriptTitle = sanitizeInput(title) || 'Untitled Screenplay';
       }
 
@@ -98,6 +130,8 @@ const NewScriptModal = ({ children, onComplete }: { children?: React.ReactNode, 
         title: scriptTitle,
         author: sanitizeInput(author) || 'Anonymous',
         content,
+        genre,
+        template_id: creationMode === 'upload' ? undefined : selectedTemplate,
       });
 
       const scriptId = script.id;
@@ -125,7 +159,7 @@ const NewScriptModal = ({ children, onComplete }: { children?: React.ReactNode, 
 
       showSuccess(creationMode === 'upload'
         ? `Script imported from "${uploadedFile?.name}" with ${content.length} blocks.`
-        : `Script "${scriptTitle}" created successfully.`);
+        : `"${scriptTitle}" created from the ${getTemplate(selectedTemplate).name} template.`);
 
       if (onComplete) onComplete();
 
@@ -138,9 +172,19 @@ const NewScriptModal = ({ children, onComplete }: { children?: React.ReactNode, 
       setTitle('');
       setSetting('');
       setCreatedScriptId(null);
+
+      if (scriptId) navigate(`/editor?id=${scriptId}`);
     } catch (err: any) {
       console.error("[NewScriptModal]", err);
-      showError("Failed to create script. Please try again.");
+      const msg = err?.message || "Failed to create script. Please try again.";
+      if (err?.code === 'PLAN_LIMIT' || /limit/i.test(msg)) {
+        showError(msg);
+        // send user to pricing to upgrade
+        setIsOpen(false);
+        navigate(err?.upgradeUrl || '/pricing');
+      } else {
+        showError("Failed to create script. Please try again.");
+      }
     } finally {
       setIsCreating(false);
     }
@@ -148,14 +192,16 @@ const NewScriptModal = ({ children, onComplete }: { children?: React.ReactNode, 
 
   return (
     <Dialog open={isOpen} onOpenChange={setIsOpen}>
-      <DialogTrigger asChild>
-        {children || (
-          <Button className="gap-2">
-            <Plus size={16} />
-            Create New
-          </Button>
-        )}
-      </DialogTrigger>
+      {!hideTrigger && (
+        <DialogTrigger asChild>
+          {children || (
+            <Button className="gap-2">
+              <Plus size={16} />
+              Create New
+            </Button>
+          )}
+        </DialogTrigger>
+      )}
       <DialogContent className="sm:max-w-[600px] max-h-[90vh] overflow-y-auto">
         <DialogHeader>
           <div className="flex items-center gap-2 mb-2">
@@ -221,28 +267,36 @@ const NewScriptModal = ({ children, onComplete }: { children?: React.ReactNode, 
                         <SelectValue placeholder="Select genre" />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="action">Action</SelectItem>
-                        <SelectItem value="comedy">Comedy</SelectItem>
-                        <SelectItem value="drama">Drama</SelectItem>
-                        <SelectItem value="sci-fi">Sci-Fi</SelectItem>
-                        <SelectItem value="thriller">Thriller</SelectItem>
-                        <SelectItem value="romance">Romance</SelectItem>
-                        <SelectItem value="horror">Horror</SelectItem>
+                        <SelectItem value="Action">Action</SelectItem>
+                        <SelectItem value="Comedy">Comedy</SelectItem>
+                        <SelectItem value="Drama">Drama</SelectItem>
+                        <SelectItem value="Sci-Fi">Sci-Fi</SelectItem>
+                        <SelectItem value="Thriller">Thriller</SelectItem>
+                        <SelectItem value="Romance">Romance</SelectItem>
+                        <SelectItem value="Horror">Horror</SelectItem>
                       </SelectContent>
                     </Select>
                   </div>
                   <div className="grid gap-2">
                     <Label htmlFor="format">Template</Label>
-                    <Select defaultValue="standard">
+                    <Select value={selectedTemplate} onValueChange={setSelectedTemplate}>
                       <SelectTrigger>
                         <SelectValue placeholder="Select template" />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="standard">Standard Screenplay</SelectItem>
-                        <SelectItem value="stage">Stage Play</SelectItem>
+                        {SCRIPT_TEMPLATES.map((t) => (
+                          <SelectItem key={t.id} value={t.id}>
+                            {t.name}
+                          </SelectItem>
+                        ))}
                       </SelectContent>
                     </Select>
                   </div>
+                </div>
+                <div className="rounded-lg border bg-muted/30 p-3 text-xs text-muted-foreground">
+                  <span className="font-semibold text-foreground">{getTemplate(selectedTemplate).name}</span>
+                  {" — "}{getTemplate(selectedTemplate).description}{" "}
+                  <span className="whitespace-nowrap">({getTemplate(selectedTemplate).pages})</span>
                 </div>
                 <div className="grid gap-2">
                   <Label htmlFor="setting" className="flex items-center gap-1.5">

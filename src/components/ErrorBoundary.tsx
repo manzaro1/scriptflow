@@ -27,6 +27,16 @@ class ErrorBoundary extends Component<Props, State> {
     ) {
       return { hasError: false, error: null };
     }
+    // Stale deployment chunk: auto-reload once to fetch fresh index.html/assets
+    const msg = error.message || '';
+    if (/Failed to fetch dynamically imported module|Importing a module script failed|ChunkLoadError|Loading chunk/i.test(msg)) {
+      const key = 'sf_chunk_reload';
+      if (sessionStorage.getItem(key) !== '1') {
+        sessionStorage.setItem(key, '1');
+        window.location.reload();
+        return { hasError: false, error: null };
+      }
+    }
     return { hasError: true, error };
   }
 

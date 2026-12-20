@@ -135,11 +135,13 @@ export interface ExecutionPlan {
 
 export interface StoryboardOutput {
   // Metadata
+  storyboardId?: string;
   scriptTitle: string;
   generatedAt: string;
   totalScenes: number;
   totalShots: number;
   estimatedDuration: number; // in seconds
+  metadata?: { estimatedDuration?: number };
   
   // Core output
   characterSheet: CharacterConsistencySheet[];
@@ -156,6 +158,33 @@ export interface StoryboardOutput {
   colorGradingStyle: string;
   musicSuggestions: string[];
   soundDesignNotes: string[];
+}
+
+// 3x3 Grid Sheet types
+export interface StoryboardGridFrame {
+  shotNumber: number;
+  slugline: string;
+  shotType: string;
+  cameraMovement: string;
+  action: string;
+  dialogueSfx: string;
+  lighting: string;
+  transition: string;
+  imagePrompt: string;
+  lens: string;
+  duration: number;
+  imageUrl?: string;
+  status?: 'pending' | 'generating' | 'ready' | 'error';
+}
+
+export interface StoryboardGrid {
+  gridId?: string;
+  type: 'grid';
+  scriptTitle: string;
+  genre: string;
+  synopsis: string;
+  frames: StoryboardGridFrame[];
+  generatedAt: string;
 }
 
 export interface StoryboardGeneratorConfig {

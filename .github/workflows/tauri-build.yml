@@ -1,0 +1,164 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact_name: ScriptFlow-linux
+            installer: deb
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact_name: ScriptFlow-macos
+            installer: dmg
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact_name: ScriptFlow-windows
+            installer: msi
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v1
+        with:
+          bun-version: latest
+
+      - name: Install system dependencies (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Install system dependencies (macOS)
+        if: matrix.os == 'macos-latest'
+        run: |
+          brew install pkg-config
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Cache node modules
+        uses: actions/cache@v4
+        with:
+          path: |
+            node_modules
+            ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('**/bun.lock') }}
+
+      - name: Install frontend dependencies
+        run: bun install
+        working-directory: /home/workspace/scriptflow
+
+      - name: Build frontend
+        run: bun run build
+        working-directory: /home/workspace/scriptflow
+        env:
+          VITE_API_URL: https://scriptflow-zaro.zocomputer.io
+
+      - name: Build Tauri app
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
+          TAURI_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: 'ScriptFlow ${{ github.ref_name }}'
+          releaseBody: 'See the assets to download this version and install.'
+          releaseDraft: false
+          prerelease: false
+          args: --target ${{ matrix.target }}
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            src-tauri/target/${{ matrix.target }}/release/bundle/${{ matrix.installer }}/*
+            src-tauri/target/${{ matrix.target }}/release/bundle/app/*
+
+  updater:
+    name: Generate Updater JSON
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Generate updater JSON
+        run: |
+          mkdir -p updater
+          VERSION="${{ github.ref_name }}"
+          VERSION="${VERSION#v}"
+          
+          cat > updater/latest.json << EOF
+          {
+            "version": "$VERSION",
+            "notes": "See GitHub releases for changelog",
+            "pub_date": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+            "platforms": {
+              "linux-x86_64": {
+                "signature": "",
+                "url": "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/ScriptFlow_${VERSION}_amd64.deb"
+              },
+              "darwin-x86_64": {
+                "signature": "",
+                "url": "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/ScriptFlow_${VERSION}_x64.dmg"
+              },
+              "windows-x86_64": {
+                "signature": "",
+                "url": "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/ScriptFlow_${VERSION}_x64_en-US.msi"
+              }
+            }
+          }
+          EOF
+          
+          cat updater/latest.json
+
+      - name: Upload updater JSON
+        uses: actions/upload-artifact@v4
+        with:
+          name: updater-json
+          path: updater/latest.json
+
+      - name: Create/Update updater endpoint
+        run: |
+          # This would be deployed to your server
+          # For now, we'll just output the JSON for manual deployment
+          echo "Updater JSON generated at artifacts/updater/latest.json"
+          echo "Deploy this to your server at: https://scriptflow-zaro.zocomputer.io/updater/latest.json"

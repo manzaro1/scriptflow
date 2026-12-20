@@ -1,7 +1,7 @@
 "use client";
 
 import React from 'react';
-import { Navigate } from 'react-router-dom';
+import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from "@/hooks/use-auth";
 import { Loader2 } from 'lucide-react';
 
@@ -10,7 +10,8 @@ interface AuthGuardProps {
 }
 
 const AuthGuard = ({ children }: AuthGuardProps) => {
-  const { isAuthenticated, loading } = useAuth();
+  const { user, isAuthenticated, loading } = useAuth();
+  const location = useLocation();
 
   if (loading) {
     return (
@@ -22,6 +23,18 @@ const AuthGuard = ({ children }: AuthGuardProps) => {
 
   if (!isAuthenticated) {
     return <Navigate to="/auth" replace />;
+  }
+
+  // Allow access to profile-setup even if profile not complete
+  if (user && !user.profile_complete && location.pathname !== '/profile-setup') {
+    const seenKey = `sf_profile_setup_seen_${user.id}`;
+    const alreadySeen = localStorage.getItem(seenKey);
+    if (!alreadySeen) {
+      localStorage.setItem(seenKey, '1');
+      const redirect = encodeURIComponent(location.pathname + location.search);
+      return <Navigate to={`/profile-setup?redirect=${redirect}`} replace />;
+    }
+    // Seen once already: let the user through; an in-app notification reminds them
   }
 
   return <>{children}</>;

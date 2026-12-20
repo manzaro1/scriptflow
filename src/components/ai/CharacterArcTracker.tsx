@@ -92,9 +92,17 @@ CRITICAL: Return ONLY valid JSON array. No markdown fences.`,
     }
 
     const parsed = extractJSONFromResponse(text);
+    let items: any[] | null = null;
     if (Array.isArray(parsed)) {
-      setArcs(parsed);
-      if (parsed.length > 0) setSelectedChar(parsed[0].character);
+      items = parsed;
+    } else if (parsed && typeof parsed === 'object') {
+      const wrapped = parsed.arcs || parsed.characters || parsed.results || parsed.data || parsed.items;
+      if (Array.isArray(wrapped)) items = wrapped;
+    }
+
+    if (items) {
+      setArcs(items.filter(Boolean));
+      if (items.length > 0) setSelectedChar(items[0].character || null);
     } else {
       console.error('[CharacterArcTracker] Failed to parse:', text?.substring(0, 200));
       showError("Failed to parse character arc data. Please try again.");

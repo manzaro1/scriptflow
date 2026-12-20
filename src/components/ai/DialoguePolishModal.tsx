@@ -7,6 +7,7 @@ import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { aiPrompt } from "@/utils/ai-client";
+import { extractJSONFromResponse } from "@/utils/json-extract";
 import { showError, showSuccess } from "@/utils/toast";
 
 interface ScriptBlock {
@@ -89,12 +90,11 @@ Return ONLY valid JSON array, no markdown fences.`,
       return;
     }
 
-    try {
-      const parsed = JSON.parse(text.trim());
-      if (Array.isArray(parsed)) {
-        setResults(parsed);
-      }
-    } catch {
+    const parsed = extractJSONFromResponse(text);
+    const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.lines) ? parsed.lines : [];
+    if (list.length) {
+      setResults(list);
+    } else {
       showError("Failed to parse polished dialogue.");
     }
   };

@@ -5,6 +5,7 @@ import { AlertCircle, RefreshCw, X, Check } from 'lucide-react';
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { api } from "@/lib/api";
+import { desktopAPI } from "@/lib/desktop-api";
 import { showSuccess, showError } from "@/utils/toast";
 
 interface ScriptSyncBannerProps {
@@ -44,16 +45,8 @@ const ScriptSyncBanner = ({ scripts, onSyncComplete }: ScriptSyncBannerProps) =>
 
   const checkScriptHasCharacters = async (scriptId: string): Promise<boolean> => {
     try {
-      const res = await fetch(`/api/scripts/${scriptId}/characters`, {
-        headers: {
-          'Authorization': `Bearer ${localStorage.getItem('scriptflow_token')}`,
-        },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        return data.characters && data.characters.length > 0;
-      }
-      return false;
+      const characters = await api.getCharacters(scriptId);
+      return characters && characters.length > 0;
     } catch {
       return false;
     }
@@ -64,6 +57,10 @@ const ScriptSyncBanner = ({ scripts, onSyncComplete }: ScriptSyncBannerProps) =>
     
     for (const scriptId of needsSync) {
       try {
+        // Character sync is a server-side operation; skip offline
+        const online = await desktopAPI.checkOnlineStatus();
+        if (!online) continue;
+        
         const res = await fetch(`/api/scripts/${scriptId}/characters/sync`, {
           method: 'POST',
           headers: {
